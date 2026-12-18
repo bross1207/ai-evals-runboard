@@ -1,0 +1,369 @@
+//! Parsing of one line of a Runboard `.jsonl` file into a typed event.
+//! The format is defined in SPEC.md; this follows its "rules for readers":
+//! unknown fields and kinds are tolerated, bad lines are reported, not fatal.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::Value;
+
+pub const SUPPORTED_VERSION: u64 = 1;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub ts: DateTime<Utc>,
+    pub run: String,
+    pub body: Body,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Body {
+    RunStart {
+        run_type: RunType,
+        solution: String,
+        title: Option<String>,
+        attrs: BTreeMap<String, String>,
+    },
+    RunEnd {
+        status: String,
+        error: Option<String>,
+    },
+    Step(StepEvent),
+    StepStart {
+        span: String,
+        name: String,
+        step_type: StepType,
+    },
+    Metric(BTreeMap<String, f64>),
+    Log {
+        level: String,
+        message: String,
+    },
+    EvalCase(CaseEvent),
+    /// A kind this version doesn't know. Kept so callers can count them.
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunType {
+    Agent,
+    Eval,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StepType {
+    Llm,
+    Tool,
+    Retrieval,
+    Other,
+}
+
+impl StepType {
+    pub const ALL: [StepType; 4] = [
+        StepType::Llm,
+        StepType::Tool,
+        StepType::Retrieval,
+        StepType::Other,
+    ];
+
+    fn parse(text: Option<&str>) -> StepType {
+        match text {
+            Some("llm") => StepType::Llm,
+            Some("tool") => StepType::Tool,
+            Some("retrieval") => StepType::Retrieval,
+            _ => StepType::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StepType::Llm => "llm",
+            StepType::Tool => "tool",
+            StepType::Retrieval => "retrieval",
+            StepType::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepEvent {
+    pub name: String,
+    pub step_type: StepType,
+    pub duration_ms: f64,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub span: Option<String>,
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub metrics: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseEvent {
+    pub case: String,
+    pub passed: bool,
+    /// 0.0..=1.0. Defaults to 1 for passed and 0 for failed when not given.
+    pub score: f64,
+    pub input: Option<String>,
+    pub expected: Option<String>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub tags: Vec<String>,
+    pub metrics: BTreeMap<String, f64>,
+}
+
+/// The JSON shape of a line. Every kind-specific field is optional here;
+/// `parse_line` decides what each kind needs.
+#[derive(Deserialize)]
+struct Raw {
+    v: Option<u64>,
+    ts: String,
+    run: String,
+    kind: String,
+    #[serde(default)]
+    metrics: BTreeMap<String, Value>,
+    #[serde(default)]
+    attrs: BTreeMap<String, Value>,
+    run_type: Option<String>,
+    solution: Option<String>,
+    title: Option<String>,
+    status: Option<String>,
+    error: Option<String>,
+    name: Option<String>,
+    step_type: Option<String>,
+    duration_ms: Option<f64>,
+    span: Option<String>,
+    input: Option<Value>,
+    output: Option<Value>,
+    expected: Option<Value>,
+    level: Option<String>,
+    message: Option<String>,
+    case: Option<String>,
+    passed: Option<bool>,
+    score: Option<f64>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+/// Parses one line. `Err` means the line should be skipped and counted.
+pub fn parse_line(line: &str) -> Result<Event, String> {
+    let raw: Raw = serde_json::from_str(line).map_err(|e| e.to_string())?;
+
+    if raw.v.unwrap_or(SUPPORTED_VERSION) > SUPPORTED_VERSION {
+        return Err(format!("unsupported format version {}", raw.v.unwrap_or(0)));
+    }
+    if raw.run.is_empty() {
+        return Err("empty run id".into());
+    }
+    let ts = DateTime::parse_from_rfc3339(&raw.ts)
+        .map_err(|e| format!("bad timestamp {:?}: {e}", raw.ts))?
+        .with_timezone(&Utc);
+
+    let metrics: BTreeMap<String, f64> = raw
+        .metrics
+        .iter()
+        .filter_map(|(name, value)| Some((name.clone(), value.as_f64()?)))
+        .filter(|(_, value)| value.is_finite())
+        .collect();
+
+    let body = match raw.kind.as_str() {
+        "run.start" => Body::RunStart {
+            run_type: match raw.run_type.as_deref() {
+                Some("eval") => RunType::Eval,
+                _ => RunType::Agent,
+            },
+            solution: raw.solution.unwrap_or_else(|| "unknown".into()),
+            title: raw.title.filter(|t| !t.trim().is_empty()),
+            attrs: raw
+                .attrs
+                .iter()
+                .map(|(key, value)| (key.clone(), as_text(value)))
+                .collect(),
+        },
+        "run.end" => Body::RunEnd {
+            status: raw.status.unwrap_or_else(|| "ok".into()),
+            error: raw.error,
+        },
+        "step" => Body::Step(StepEvent {
+            name: raw.name.unwrap_or_else(|| "(unnamed)".into()),
+            step_type: StepType::parse(raw.step_type.as_deref()),
+            duration_ms: raw.duration_ms.filter(|d| d.is_finite()).unwrap_or(0.0).max(0.0),
+            ok: raw.status.as_deref() != Some("error"),
+            error: raw.error,
+            span: raw.span,
+            input: raw.input.as_ref().map(as_text),
+            output: raw.output.as_ref().map(as_text),
+            metrics,
+        }),
+        "step.start" => Body::StepStart {
+            span: raw.span.ok_or("step.start without span")?,
+            name: raw.name.unwrap_or_else(|| "(unnamed)".into()),
+            step_type: StepType::parse(raw.step_type.as_deref()),
+        },
+        "metric" => Body::Metric(metrics),
+        "log" => Body::Log {
+            level: raw.level.unwrap_or_else(|| "info".into()),
+            message: raw.message.unwrap_or_default(),
+        },
+        "eval.case" => {
+            let passed = raw.passed.ok_or("eval.case without passed")?;
+            Body::EvalCase(CaseEvent {
+                case: raw.case.ok_or("eval.case without case id")?,
+                passed,
+                score: raw
+                    .score
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(if passed { 1.0 } else { 0.0 })
+                    .clamp(0.0, 1.0),
+                input: raw.input.as_ref().map(as_text),
+                expected: raw.expected.as_ref().map(as_text),
+                output: raw.output.as_ref().map(as_text),
+                error: raw.error,
+                tags: raw.tags,
+                metrics,
+            })
+        }
+        other => Body::Unknown(other.to_string()),
+    };
+
+    Ok(Event { ts, run: raw.run, body })
+}
+
+/// Strings as they are; any other JSON value as compact JSON (SPEC.md §5).
+fn as_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(line: &str) -> Body {
+        parse_line(line).unwrap().body
+    }
+
+    #[test]
+    fn parses_the_spec_examples() {
+        let e = parse_line(r#"{"v":1,"ts":"2026-12-16T21:54:03.120Z","run":"20261216-215403-k3f9","kind":"run.start","run_type":"agent","solution":"invoice-agent","title":"Process March invoices","attrs":{"model":"qwen3-coder"}}"#).unwrap();
+        assert_eq!(e.run, "20261216-215403-k3f9");
+        assert_eq!(e.ts.to_rfc3339(), "2026-12-16T21:54:03.120+00:00");
+        match e.body {
+            Body::RunStart { run_type, solution, title, attrs } => {
+                assert_eq!(run_type, RunType::Agent);
+                assert_eq!(solution, "invoice-agent");
+                assert_eq!(title.as_deref(), Some("Process March invoices"));
+                assert_eq!(attrs["model"], "qwen3-coder");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        match body(r#"{"v":1,"ts":"2026-12-16T21:54:05.870Z","run":"r","kind":"step","name":"plan","step_type":"llm","duration_ms":2710,"status":"ok","input":"You are...","output":"1. List","metrics":{"input_tokens":812,"output_tokens":164,"cost_usd":0.0031}}"#) {
+            Body::Step(step) => {
+                assert_eq!(step.name, "plan");
+                assert_eq!(step.step_type, StepType::Llm);
+                assert_eq!(step.duration_ms, 2710.0);
+                assert!(step.ok);
+                assert_eq!(step.metrics["input_tokens"], 812.0);
+                assert_eq!(step.output.as_deref(), Some("1. List"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        assert_eq!(
+            body(r#"{"v":1,"ts":"2026-12-16T21:55:10.002Z","run":"r","kind":"run.end","status":"ok"}"#),
+            Body::RunEnd { status: "ok".into(), error: None }
+        );
+        assert_eq!(
+            body(r#"{"v":1,"ts":"2026-12-16T21:54:03.160Z","run":"r","kind":"step.start","span":"s1","name":"plan","step_type":"llm"}"#),
+            Body::StepStart { span: "s1".into(), name: "plan".into(), step_type: StepType::Llm }
+        );
+        match body(r#"{"v":1,"ts":"2026-12-16T21:54:06.000Z","run":"r","kind":"metric","metrics":{"queue_depth":14,"tokens_per_sec":38.2}}"#) {
+            Body::Metric(m) => assert_eq!(m["tokens_per_sec"], 38.2),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            body(r#"{"v":1,"ts":"2026-12-16T21:54:06.310Z","run":"r","kind":"log","level":"warn","message":"No due date"}"#),
+            Body::Log { level: "warn".into(), message: "No due date".into() }
+        );
+        match body(r#"{"v":1,"ts":"2026-12-16T22:10:41.500Z","run":"r","kind":"eval.case","case":"refund-policy-03","passed":true,"score":0.9,"input":"Can I?","expected":"Yes","output":"You can","tags":["policy"],"metrics":{"duration_ms":1840}}"#) {
+            Body::EvalCase(case) => {
+                assert_eq!(case.case, "refund-policy-03");
+                assert!(case.passed);
+                assert_eq!(case.score, 0.9);
+                assert_eq!(case.tags, ["policy"]);
+                assert_eq!(case.metrics["duration_ms"], 1840.0);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn tolerates_unknown_fields_and_kinds() {
+        let line = r#"{"v":1,"ts":"2026-12-16T21:54:06Z","run":"r","kind":"future.thing","novel":{"a":[1,2]},"metrics":{"ok":1,"text":"skip me"}}"#;
+        assert_eq!(body(line), Body::Unknown("future.thing".into()));
+        let with_extra = r#"{"v":1,"ts":"2026-12-16T21:54:06Z","run":"r","kind":"log","level":"info","message":"hi","extra":true}"#;
+        assert!(matches!(body(with_extra), Body::Log { .. }));
+    }
+
+    #[test]
+    fn rejects_lines_that_cannot_be_used() {
+        for bad in [
+            "",
+            "not json",
+            r#"{"v":1,"ts":"2026-12-16T21:54:06Z","kind":"log"}"#, // no run
+            r#"{"v":1,"ts":"yesterday","run":"r","kind":"log"}"#,
+            r#"{"v":2,"ts":"2026-12-16T21:54:06Z","run":"r","kind":"log"}"#,
+            r#"{"v":1,"ts":"2026-12-16T21:54:06Z","run":"","kind":"log"}"#,
+            r#"{"v":1,"ts":"2026-12-16T21:54:06Z","run":"r","kind":"eval.case","case":"c"}"#,
+            r#"{"v":1,"ts":"2026-12-16T21:54:06Z","run":"r","kind":"step.start","name":"x"}"#,
+            r#"{"v":1,"ts":"2026-12-16T21:54:06Z","run":"r","kind":"step","name":"x""#, // cut off
+        ] {
+            assert!(parse_line(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn fills_defaults_for_loose_emitters() {
+        match body(r#"{"ts":"2026-12-16T16:54:06-05:00","run":"r","kind":"step","status":"error","error":"boom","step_type":"weird","duration_ms":-5}"#) {
+            Body::Step(step) => {
+                assert_eq!(step.name, "(unnamed)");
+                assert_eq!(step.step_type, StepType::Other);
+                assert_eq!(step.duration_ms, 0.0);
+                assert!(!step.ok);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Timestamps with an offset are converted to UTC.
+        let e = parse_line(r#"{"ts":"2026-12-16T16:54:06-05:00","run":"r","kind":"log"}"#).unwrap();
+        assert_eq!(e.ts.to_rfc3339(), "2026-12-16T21:54:06+00:00");
+    }
+
+    #[test]
+    fn eval_scores_default_from_passed_and_are_clamped() {
+        let case = |extra: &str| match body(&format!(
+            r#"{{"ts":"2026-12-16T21:54:06Z","run":"r","kind":"eval.case","case":"c"{extra}}}"#
+        )) {
+            Body::EvalCase(case) => case,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(case(r#","passed":true"#).score, 1.0);
+        assert_eq!(case(r#","passed":false"#).score, 0.0);
+        assert_eq!(case(r#","passed":true,"score":7"#).score, 1.0);
+        assert_eq!(case(r#","passed":false,"score":0.4"#).score, 0.4);
+    }
+
+    #[test]
+    fn structured_text_fields_become_compact_json() {
+        match body(r#"{"ts":"2026-12-16T21:54:06Z","run":"r","kind":"step","name":"read_file","step_type":"tool","duration_ms":3,"status":"ok","input":{"path":"a.txt","lines":10},"output":["x","y"]}"#) {
+            Body::Step(step) => {
+                assert_eq!(step.input.as_deref(), Some(r#"{"lines":10,"path":"a.txt"}"#));
+                assert_eq!(step.output.as_deref(), Some(r#"["x","y"]"#));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "runboard-event-v1",
+  "title": "Runboard event, version 1",
+  "description": "One line of a Runboard .jsonl file. See SPEC.md. Unknown fields are allowed everywhere.",
+  "type": "object",
+  "required": ["v", "ts", "run", "kind"],
+  "properties": {
+    "v": { "const": 1 },
+    "ts": { "type": "string", "format": "date-time" },
+    "run": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,100}$" },
+    "kind": { "type": "string" },
+    "metrics": { "type": "object", "additionalProperties": { "type": "number" } },
+    "attrs": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "run.start" } } },
+      "then": {
+        "required": ["run_type", "solution"],
+        "properties": {
+          "run_type": { "enum": ["agent", "eval"] },
+          "solution": { "type": "string", "minLength": 1 },
+          "title": { "type": "string" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "run.end" } } },
+      "then": {
+        "required": ["status"],
+        "properties": {
+          "status": { "enum": ["ok", "error", "cancelled"] },
+          "error": { "type": "string" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "step" } } },
+      "then": {
+        "required": ["name", "step_type", "duration_ms", "status"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "step_type": { "enum": ["llm", "tool", "retrieval", "other"] },
+          "duration_ms": { "type": "number", "minimum": 0 },
+          "status": { "enum": ["ok", "error"] },
+          "error": { "type": "string" },
+          "span": { "type": "string" },
+          "parent": { "type": "string" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "step.start" } } },
+      "then": {
+        "required": ["span", "name", "step_type"],
+        "properties": {
+          "span": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "step_type": { "enum": ["llm", "tool", "retrieval", "other"] },
+          "parent": { "type": "string" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "metric" } } },
+      "then": {
+        "required": ["metrics"],
+        "properties": { "metrics": { "minProperties": 1 } }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "log" } } },
+      "then": {
+        "required": ["level", "message"],
+        "properties": {
+          "level": { "enum": ["debug", "info", "warn", "error"] },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "eval.case" } } },
+      "then": {
+        "required": ["case", "passed"],
+        "properties": {
+          "case": { "type": "string", "minLength": 1 },
+          "passed": { "type": "boolean" },
+          "score": { "type": "number", "minimum": 0, "maximum": 1 },
+          "error": { "type": "string" },
+          "tags": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  ]
+}
