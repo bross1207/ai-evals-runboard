@@ -1,5 +1,68 @@
 # Changelog
 
+## 2026-12-19, second update: comparing runs and grouping failures
+
+Two views for finding out why something went wrong. Both use optional
+additions to the event format, which stays at version 1.
+
+### Added
+
+**Compare: this run next to another (Live tab)**
+
+- A "Compare" section beside Steps, Charts and Log. It lists the other
+  runs of the same solution, earlier runs with the same title first, and
+  picks the most recent earlier run with the same title by itself. For a
+  document pipeline that is the same document processed before.
+- A summary of both runs: result, time, steps, errors and tokens, with the
+  change, and which run attributes differed (model, git commit and so on).
+- The two runs' steps lined up by name, with each side's time and tokens
+  and whether the outputs match. A step only one run has (a repair call,
+  say) gets its own row.
+- Click a step to compare its output or its input. Two JSON outputs are
+  compared field by field (`tax_amount: 65.0 → 83.0`), ignoring key order
+  and spacing. Anything else is compared line by line.
+
+**"What failed" (Evals tab)**
+
+- Failed cases grouped by reason and by tag, each with its count and the
+  change against the baseline run. Clicking a reason or a tag narrows the
+  case table to those cases.
+- The reason is each name in the case's new `failures` list. A failed case
+  without one is grouped by the first line of its error.
+- The case detail lists what the case failed on, and, when the case and its
+  baseline both have JSON output, which fields changed since the baseline.
+
+**Event format (SPEC.md, schema/event.schema.json)**
+
+- `eval.case`: `failures`, a list of short names of what was wrong (at most
+  30, each at most 80 characters).
+
+**Emitters**
+
+- Python: `run.eval_case(..., failures=[...])`.
+- Node: `run.evalCase(id, { ..., failures: [...] })`.
+
+**Other**
+
+- `src/diff.rs`: line, JSON-field and step comparison.
+- `examples/make_history.py` now includes three documents processed twice
+  (to try Compare) and eval cases with failure names and tags.
+- `sample-runs/` regenerated: failed cases carry `failures`.
+
+### Fixed
+
+- A table could draw over the detail panel docked below it when little
+  height was left (the Steps and Evals tables, and the new comparison
+  table). Tables now shrink and scroll instead.
+
+### Testing
+
+- `cargo test`: 37 tests pass, on Linux.
+- Compare and "What failed" were driven with simulated clicks in a virtual
+  display: opening Compare, opening a step's field and line comparison, and
+  narrowing the case table by reason.
+- Not yet run on macOS.
+
 ## 2026-12-19
 
 Runboard now answers "how is the project doing over time" as well as "what

@@ -196,6 +196,7 @@ The result of one test case in an eval run.
 | `output` | string | no | What the system produced. |
 | `error` | string | no | Set if the case could not be run at all. |
 | `tags` | array of strings | no | Categories for filtering, e.g. `["math","multi-step"]`. |
+| `failures` | array of strings | no | For a failed case: short names of what was wrong, e.g. `["payment_terms","subtotal"]` or `["verdict is signal"]`. At most 30, each at most 80 characters. |
 | `metrics` | object | no | Recommended: `duration_ms`, `input_tokens`, `output_tokens`, `cost_usd`. |
 
 ```json
@@ -204,6 +205,16 @@ The result of one test case in an eval run.
 
 An eval run SHOULD set `attrs.dataset` and `attrs.model` in its `run.start`
 so viewers can tell which runs are comparable.
+
+Viewers group failed cases by the entries in `failures`, to show what an
+eval mostly fails on. Use names that repeat across cases (the field that
+was wrong, the check that failed), not sentences about one case; the
+details belong in `output`. A failed case with no `failures` is grouped by
+the first line of its `error`, if it has one.
+
+```json
+{"v":1,"ts":"2026-12-16T22:10:44.100Z","run":"20261216-221030-p7qd","kind":"eval.case","case":"inv-007-phone-photo","passed":false,"score":0.81,"tags":["vision"],"failures":["payment_terms","subtotal"]}
+```
 
 ## 4. Well-known metric names
 

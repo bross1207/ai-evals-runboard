@@ -433,10 +433,154 @@ pub fn change_counts(rows: &[CaseRow]) -> (usize, usize, usize) {
     (count(Change::Regressed), count(Change::Improved), count(Change::New))
 }
 
+/// Failed cases that share a reason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailureGroup {
+    pub reason: String,
+    /// Ids of the cases failing for this reason, in file order.
+    pub cases: Vec<String>,
+    /// How many cases failed for this reason in the baseline run. None
+    /// without a baseline.
+    pub in_baseline: Option<usize>,
+}
+
+/// Shown for a failed case that gives neither failure names nor an error.
+pub const NO_REASON: &str = "(no reason given)";
+
+/// Why a case failed, as short names. Its `failures` if it lists any,
+/// else the first line of its error, else `NO_REASON`. Empty for a pass.
+pub fn failure_reasons(case: &CaseEvent) -> Vec<String> {
+    if case.passed {
+        return Vec::new();
+    }
+    if !case.failures.is_empty() {
+        let mut reasons = case.failures.clone();
+        reasons.dedup();
+        return reasons;
+    }
+    let from_error = case
+        .error
+        .as_deref()
+        .and_then(|error| error.lines().next())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.chars().take(crate::event::MAX_FAILURE_CHARS).collect::<String>());
+    vec![from_error.unwrap_or_else(|| NO_REASON.to_string())]
+}
+
+/// Groups a run's failed cases by reason, biggest group first. A case that
+/// failed for two reasons is in both groups.
+pub fn failure_groups(current: &Run, baseline: Option<&Run>) -> Vec<FailureGroup> {
+    let count = |run: &Run| {
+        let mut by_reason: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for case in &run.cases {
+            for reason in failure_reasons(&case.event) {
+                by_reason.entry(reason).or_default().push(case.event.case.clone());
+            }
+        }
+        by_reason
+    };
+    let before = baseline.map(count);
+    let mut groups: Vec<FailureGroup> = count(current)
+        .into_iter()
+        .map(|(reason, cases)| FailureGroup {
+            in_baseline: before.as_ref().map(|b| b.get(&reason).map_or(0, Vec::len)),
+            reason,
+            cases,
+        })
+        .collect();
+    groups.sort_by(|a, b| b.cases.len().cmp(&a.cases.len()).then_with(|| a.reason.cmp(&b.reason)));
+    groups
+}
+
+/// How the cases carrying one tag did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagResult {
+    pub tag: String,
+    pub cases: usize,
+    pub failed: usize,
+    /// Failed cases with this tag in the baseline run. None without one.
+    pub failed_in_baseline: Option<usize>,
+}
+
+/// Results per tag, for tags with at least one failure, worst first.
+pub fn failures_by_tag(current: &Run, baseline: Option<&Run>) -> Vec<TagResult> {
+    let count = |run: &Run| {
+        let mut by_tag: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for case in &run.cases {
+            for tag in &case.event.tags {
+                let entry = by_tag.entry(tag.clone()).or_default();
+                entry.0 += 1;
+                entry.1 += usize::from(!case.event.passed);
+            }
+        }
+        by_tag
+    };
+    let before = baseline.map(count);
+    let mut rows: Vec<TagResult> = count(current)
+        .into_iter()
+        .filter(|(_, (_, failed))| *failed > 0)
+        .map(|(tag, (cases, failed))| TagResult {
+            failed_in_baseline: before.as_ref().map(|b| b.get(&tag).map_or(0, |(_, failed)| *failed)),
+            tag,
+            cases,
+            failed,
+        })
+        .collect();
+    rows.sort_by(|a, b| b.failed.cmp(&a.failed).then_with(|| a.tag.cmp(&b.tag)));
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::parse_line;
+
+    #[test]
+    fn failed_cases_are_grouped_by_reason_and_by_tag() {
+        let case = |run: &str, id: &str, passed: bool, extra: &str| {
+            format!(r#"{{"v":1,"ts":"2026-12-16T21:00:00Z","run":"{run}","kind":"eval.case","case":"{id}","passed":{passed}{extra}}}"#)
+        };
+        let lines = [
+            case("now", "c1", false, r#","failures":["payment_terms","subtotal"],"tags":["vision"]"#),
+            case("now", "c2", false, r#","failures":["payment_terms"],"tags":["vision","scan"]"#),
+            case("now", "c3", false, r#","error":"LLMError: timed out after 300s\nTraceback...","tags":["text"]"#),
+            case("now", "c4", false, r#","tags":["text"]"#),
+            case("now", "c5", true, r#","failures":["ignored on a pass"],"tags":["text","vision"]"#),
+            case("before", "c1", false, r#","failures":["payment_terms"],"tags":["vision"]"#),
+            case("before", "c2", true, r#","tags":["vision","scan"]"#),
+            case("before", "c3", false, r#","failures":["due_date"],"tags":["text"]"#),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let store = store(&lines);
+        let (now, before) = (&store.runs["now"], &store.runs["before"]);
+
+        let groups = failure_groups(now, Some(before));
+        let shown: Vec<(&str, Vec<&str>, Option<usize>)> = groups
+            .iter()
+            .map(|g| (g.reason.as_str(), g.cases.iter().map(String::as_str).collect(), g.in_baseline))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("payment_terms", vec!["c1", "c2"], Some(1)),
+                (NO_REASON, vec!["c4"], Some(0)),
+                ("LLMError: timed out after 300s", vec!["c3"], Some(0)),
+                ("subtotal", vec!["c1"], Some(0)),
+            ]
+        );
+        assert!(failure_groups(now, None).iter().all(|g| g.in_baseline.is_none()));
+        assert!(failure_groups(before, None).iter().any(|g| g.reason == "due_date"));
+
+        let tags = failures_by_tag(now, Some(before));
+        let shown: Vec<(&str, usize, usize, Option<usize>)> =
+            tags.iter().map(|t| (t.tag.as_str(), t.cases, t.failed, t.failed_in_baseline)).collect();
+        // "vision" has 3 cases (one passed); "text" likewise.
+        assert_eq!(
+            shown,
+            [("text", 3, 2, Some(1)), ("vision", 3, 2, Some(1)), ("scan", 1, 1, Some(0))]
+        );
+    }
 
     fn store(lines: &[&str]) -> Store {
         let mut store = Store::default();

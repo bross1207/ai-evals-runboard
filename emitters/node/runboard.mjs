@@ -126,10 +126,14 @@ export class Run {
     this.emit("metric", { metrics });
   }
 
-  evalCase(caseId, { passed, score, input, expected, output, error, tags, metrics } = {}) {
+  // For a failed case, `failures` is a list of short names of what was wrong
+  // (the field, the check), so Runboard can group failures.
+  evalCase(caseId, { passed, score, input, expected, output, error, tags, failures, metrics } = {}) {
+    const named = (failures ?? []).map((f) => String(f).slice(0, 80)).filter((f) => f.trim()).slice(0, 30);
     this.emit("eval.case", {
       case: caseId, passed: Boolean(passed), score, input: text(input),
-      expected: text(expected), output: text(output), error, tags, metrics,
+      expected: text(expected), output: text(output), error, tags,
+      failures: named.length ? named : undefined, metrics,
     });
   }
 

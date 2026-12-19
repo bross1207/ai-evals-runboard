@@ -91,7 +91,8 @@
           "passed": { "type": "boolean" },
           "score": { "type": "number", "minimum": 0, "maximum": 1 },
           "error": { "type": "string" },
-          "tags": { "type": "array", "items": { "type": "string" } }
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "failures": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 80 }, "maxItems": 30 }
         }
       }
     }

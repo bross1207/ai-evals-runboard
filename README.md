@@ -84,11 +84,21 @@ walks through adding it to a program.
   attention" hides the green ones, and the filter box matches outcomes too.
   A run whose program died without ending it shows as "abandoned".
 - **Live**: click a bar in the timeline or a row in the table to see that
-  step's input and output. Charts and Log are tabs under the timeline.
+  step's input and output. Charts, Log and Compare are tabs under the
+  timeline.
+- **Compare** (in Live) puts the run next to another run of the same
+  solution. An earlier run with the same title, such as the same document
+  processed before, is picked for you. It shows the result, time, steps and
+  tokens of both, which settings differed (model, git commit), and the two
+  runs' steps lined up by name. Click a step to see how its output differs:
+  field by field when both outputs are JSON, otherwise line by line.
 - **Evals**: "Compare with" picks the baseline; it defaults to the previous
   eval run of the same solution and dataset. Click a column header to sort,
   click a row for the case detail. A case counts as regressed or improved
   when it flips between pass and fail, or its score moves by more than 0.05.
+  "What failed" groups the failed cases by reason and by tag, with the count
+  against the baseline; click a group to see only its cases. Reasons come
+  from the `failures` a case reports (see SPEC.md), or its error.
 - **Trends**: pick a solution and a window (24 hours to everything). The
   readouts compare the window with the one just before it. "Need attention"
   is the share of finished runs that ended amber or red. Runs are grouped by
@@ -108,6 +118,7 @@ walks through adding it to a program.
 | `src/event.rs` | Parses one line into a typed event. |
 | `src/store.rs` | Builds runs from events; eval summary and comparison. |
 | `src/trends.rs` | Roll-ups across runs for the Trends tab. |
+| `src/diff.rs` | Comparing text, JSON fields and the steps of two runs. |
 | `src/host.rs` | This machine's name and whether a process is alive, for spotting abandoned runs. |
 | `src/watcher.rs` | Background thread that tails the folder. |
 | `src/app.rs` | The egui UI. |
@@ -121,7 +132,5 @@ walks through adding it to a program.
 
 - Nest child steps under their parent in the timeline (`parent` is in the spec)
 - A solution filter on the run list, and deleting or archiving old runs
-- Compare two runs of the same input side by side
-- Group failed eval cases by what failed
-- Diff view between output and baseline output
+- A prompt lab: re-run a recorded model step with a changed prompt or model
 - A socket transport for remote agents

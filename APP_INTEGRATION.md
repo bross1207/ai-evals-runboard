@@ -218,9 +218,16 @@ with Run("my-agent", run_type="eval", title="Refund policy suite",
             score=similarity(got, case.expected),     # optional, 0 to 1
             input=case.question, expected=case.expected, output=got,
             tags=[case.topic],                        # optional
+            failures=wrong_fields(got, case.expected),  # optional: what was wrong, as short names
             duration_ms=round((time.perf_counter() - started) * 1000),
         )
 ```
+
+`failures` is what lets Runboard say what an eval mostly fails on. Give
+names that repeat across cases: the field that was wrong (`"payment_terms"`),
+the check that failed (`"cites a recall"`). Not a sentence about one case;
+that belongs in `output`. The Evals tab groups failed cases by these names
+and by tag, and clicking a group shows its cases.
 
 Three things make comparisons work:
 

@@ -115,11 +115,17 @@ pub struct CaseEvent {
     pub output: Option<String>,
     pub error: Option<String>,
     pub tags: Vec<String>,
+    /// Short names for what was wrong, when the case failed: a field, a check.
+    pub failures: Vec<String>,
     pub metrics: BTreeMap<String, f64>,
 }
 
 /// The JSON shape of a line. Every kind-specific field is optional here;
 /// `parse_line` decides what each kind needs.
+/// Limits on `eval.case` failure names (SPEC.md §3.7).
+pub const MAX_FAILURE_CHARS: usize = 80;
+pub const MAX_FAILURES: usize = 30;
+
 /// Longest outcome label kept (SPEC.md §3.2).
 pub const MAX_OUTCOME_CHARS: usize = 40;
 
@@ -174,6 +180,8 @@ struct Raw {
     score: Option<f64>,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    failures: Vec<Value>,
 }
 
 /// Parses one line. `Err` means the line should be skipped and counted.
@@ -259,6 +267,15 @@ pub fn parse_line(line: &str) -> Result<Event, String> {
                 output: raw.output.as_ref().map(as_text),
                 error: raw.error,
                 tags: raw.tags,
+                // Used as group names, so keep each to one short line.
+                failures: raw
+                    .failures
+                    .iter()
+                    .map(|value| as_text(value).split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|text| !text.is_empty())
+                    .map(|text| text.chars().take(MAX_FAILURE_CHARS).collect())
+                    .take(MAX_FAILURES)
+                    .collect(),
                 metrics,
             })
         }

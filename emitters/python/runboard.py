@@ -34,6 +34,8 @@ Eval runs:
     with Run("my-agent", run_type="eval", title="Refund policy suite",
              dataset="refunds-v2", model="qwen3-coder") as run:
         run.eval_case("refund-01", passed=True, score=0.9, input=q, expected=a, output=got)
+        run.eval_case("refund-02", passed=False, input=q, expected=a, output=got,
+                      failures=["wrong amount"])     # what was wrong, for grouping
 
 Each run records the host, process id and git commit it ran on. A run still
 open when the program exits is ended as an error. Reporting never raises: if
@@ -162,10 +164,14 @@ class Run:
         self.emit("metric", metrics=metrics)
 
     def eval_case(self, case, passed, score=None, input=None, expected=None, output=None,
-                  error=None, tags=None, **metrics):
+                  error=None, tags=None, failures=None, **metrics):
+        """One test case of an eval run. For a failed case, `failures` is a
+        list of short names of what was wrong (the field, the check), so
+        Runboard can group failures: failures=["payment_terms", "subtotal"]."""
+        named = [str(f)[:80] for f in (failures or []) if str(f).strip()][:30]
         self.emit("eval.case", case=case, passed=bool(passed), score=score, input=_text(input),
                   expected=_text(expected), output=_text(output), error=error, tags=tags,
-                  metrics=metrics or None)
+                  failures=named or None, metrics=metrics or None)
 
     def set_outcome(self, outcome, level=None):
         """How the run came out, in the solution's own words ("QUARANTINED",

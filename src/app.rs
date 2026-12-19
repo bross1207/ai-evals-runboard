@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{Bar, BarChart, GridInput, GridMark, Line, Plot, PlotPoints, Points};
 
+use crate::diff::{self, LineKind};
 use crate::event::{Level, RunType, StepType};
 use crate::host;
 use crate::store::{self, CaseRow, Change, Run, Status, Store};
@@ -70,11 +71,18 @@ enum LiveSection {
     Steps,
     Charts,
     Log,
+    Compare,
 }
 
 struct LiveState {
     section: LiveSection,
     selected_step: Option<usize>,
+    /// The run shown next to this one in the Compare section.
+    compare_with: Option<String>,
+    /// Which row of the comparison has its details open.
+    selected_pair: Option<usize>,
+    /// In those details: compare the steps' inputs instead of their outputs.
+    compare_inputs: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +110,8 @@ struct EvalState {
     sort: SortBy,
     ascending: bool,
     selected_case: Option<String>,
+    /// Show only cases that failed for this reason (set from "What failed").
+    reason: Option<String>,
 }
 
 pub struct RunboardApp {
@@ -144,7 +154,13 @@ impl RunboardApp {
             attention_only: false,
             tab: Tab::Live,
             trends: TrendState { solution: None, range: Range::Week },
-            live: LiveState { section: LiveSection::Steps, selected_step: None },
+            live: LiveState {
+                section: LiveSection::Steps,
+                selected_step: None,
+                compare_with: None,
+                selected_pair: None,
+                compare_inputs: false,
+            },
             evals: EvalState {
                 baseline: None,
                 filter: String::new(),
@@ -152,6 +168,7 @@ impl RunboardApp {
                 sort: SortBy::FileOrder,
                 ascending: true,
                 selected_case: None,
+                reason: None,
             },
         }
     }
@@ -217,7 +234,14 @@ impl RunboardApp {
             return;
         }
         self.live.selected_step = None;
+        self.live.selected_pair = None;
+        self.live.compare_with =
+            diff::previous_run_of_same_input(self.store.runs.values(), run).map(|other| other.id.clone());
+        if self.live.section == LiveSection::Compare && self.live.compare_with.is_none() {
+            self.live.section = LiveSection::Steps;
+        }
         self.evals.selected_case = None;
+        self.evals.reason = None;
         self.evals.baseline = default_baseline(&self.store, run);
         self.selected = Some(id);
     }
@@ -389,7 +413,7 @@ impl RunboardApp {
         ui.separator();
 
         match self.tab {
-            Tab::Live => live_view(ui, run, &mut self.live),
+            Tab::Live => live_view(ui, run, &self.store, &mut self.live),
             Tab::Evals => eval_view(ui, run, &self.store, &mut self.evals),
             Tab::Trends => {}
         }
@@ -843,7 +867,7 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState) {
     });
 }
 
-fn live_view(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
+fn live_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut LiveState) {
     let now = Utc::now();
     let elapsed = run.elapsed_s(now);
 
@@ -886,6 +910,8 @@ fn live_view(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
             LiveSection::Log,
             format!("Log ({})", run.logs.len()),
         );
+        ui.selectable_value(&mut state.section, LiveSection::Compare, "Compare")
+            .on_hover_text("Put this run next to another one: what changed in the steps, the timing and the output.");
     });
     ui.separator();
 
@@ -893,7 +919,306 @@ fn live_view(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
         LiveSection::Steps => steps_section(ui, run, state),
         LiveSection::Charts => charts_section(ui, run),
         LiveSection::Log => log_section(ui, run),
+        LiveSection::Compare => compare_section(ui, run, store, state),
     }
+}
+
+/// Two texts compared. JSON objects are compared field by field; anything
+/// else line by line. `old` is the other run's text, `new` is this run's.
+fn diff_view(ui: &mut egui::Ui, id: &str, old: Option<&str>, new: Option<&str>) {
+    let (Some(old), Some(new)) = (old, new) else {
+        // Only one side exists: just show it.
+        match old.or(new) {
+            Some(text) => {
+                let note = if new.is_some() { "Only this run has it." } else { "Only the other run has it." };
+                ui.label(RichText::new(note).weak());
+                egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
+                });
+            }
+            None => {
+                ui.label(RichText::new("Neither run recorded one.").weak());
+            }
+        }
+        return;
+    };
+    if old == new {
+        ui.label(RichText::new("Identical in both runs.").color(GOOD));
+        egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(new).monospace().weak()).wrap());
+        });
+        return;
+    }
+
+    if let Some(changes) = diff::json_diff(old, new) {
+        if changes.is_empty() {
+            ui.label(RichText::new("Same data in both runs (only the formatting differs).").color(GOOD));
+            return;
+        }
+        ui.label(RichText::new(format!("{} field(s) differ", changes.len())).strong());
+        egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new((id, "fields")).striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
+                for heading in ["Field", "Other run", "This run"] {
+                    ui.label(RichText::new(heading).weak());
+                }
+                ui.end_row();
+                for change in &changes {
+                    ui.label(RichText::new(&change.path).monospace());
+                    let side = |ui: &mut egui::Ui, value: &Option<String>, color: Color32| match value {
+                        Some(value) => ui.label(RichText::new(one_line(value, 120)).monospace().color(color)),
+                        None => ui.label(RichText::new("(absent)").weak()),
+                    };
+                    side(ui, &change.old, BAD);
+                    side(ui, &change.new, GOOD);
+                    ui.end_row();
+                }
+            });
+        });
+        return;
+    }
+
+    let lines = diff::line_diff(old, new);
+    let changed = lines.iter().filter(|(kind, _)| *kind != LineKind::Same).count();
+    ui.label(
+        RichText::new(format!("{changed} line(s) differ.  − only in the other run   + only in this run")).weak(),
+    );
+    egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        for (kind, line) in lines {
+            let (mark, color) = match kind {
+                LineKind::Same => (" ", ui.visuals().weak_text_color()),
+                LineKind::Removed => ("−", BAD),
+                LineKind::Added => ("+", GOOD),
+            };
+            ui.add(egui::Label::new(RichText::new(format!("{mark} {line}")).monospace().color(color)).wrap());
+        }
+    });
+}
+
+/// This run next to another: a summary, then their steps lined up by name.
+fn compare_section(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut LiveState) {
+    // Runs of the same input first, then the rest of the solution's runs.
+    let mut candidates: Vec<&Run> = store
+        .newest_first()
+        .into_iter()
+        .filter(|other| other.id != run.id && other.solution == run.solution && other.run_type() == run.run_type())
+        .collect();
+    candidates.sort_by_key(|other| other.title != run.title); // stable: keeps newest first within each half
+    candidates.truncate(300);
+    if state.compare_with.as_ref().is_some_and(|id| !store.runs.contains_key(id)) {
+        state.compare_with = None;
+    }
+    let describe = |other: &Run| {
+        format!("{} · {} · {}", other.display_title(), other.result_label(), local_time(other.started))
+    };
+
+    // The detail panel is laid out first so it keeps the bottom of the
+    // section; everything else then fills the space above it.
+    let chosen = state.compare_with.as_ref().and_then(|id| store.runs.get(id));
+    let pairs = chosen.map(|other| diff::align_steps(&run.steps, &other.steps)).unwrap_or_default();
+    if state.selected_pair.is_some_and(|i| i >= pairs.len()) {
+        state.selected_pair = None;
+    }
+    if let Some(pair) = state.selected_pair.and_then(|i| pairs.get(i)) {
+        egui::Panel::bottom("pair_detail").resizable(true).default_size(200.0).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(pair.name()).strong());
+                ui.selectable_value(&mut state.compare_inputs, false, "Output");
+                ui.selectable_value(&mut state.compare_inputs, true, "Input");
+                for (label, step) in [("this run", pair.this), ("other run", pair.other)] {
+                    if let Some(error) = step.and_then(|s| s.event.error.as_ref()) {
+                        ui.label(RichText::new(format!("{label}: {error}")).color(BAD));
+                    }
+                }
+            });
+            let inputs = state.compare_inputs;
+            fn text(step: Option<&store::Step>, inputs: bool) -> Option<&str> {
+                let event = &step?.event;
+                if inputs { event.input.as_deref() } else { event.output.as_deref() }
+            }
+            diff_view(ui, "pair_diff", text(pair.other, inputs), text(pair.this, inputs));
+        });
+    }
+
+
+    let before = state.compare_with.clone();
+    ui.horizontal(|ui| {
+        ui.label("Compare with");
+        let current = state
+            .compare_with
+            .as_ref()
+            .and_then(|id| store.runs.get(id))
+            .map(describe)
+            .unwrap_or_else(|| "nothing".to_string());
+        egui::ComboBox::from_id_salt("compare_with").selected_text(current).width(420.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut state.compare_with, None, "nothing");
+            for other in &candidates {
+                ui.selectable_value(&mut state.compare_with, Some(other.id.clone()), describe(other));
+            }
+        });
+        ui.label(RichText::new("Earlier runs of the same input are listed first.").small().weak());
+    });
+    if state.compare_with != before {
+        state.selected_pair = None;
+    }
+    let Some(other) = state.compare_with.as_ref().and_then(|id| store.runs.get(id)) else {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(if candidates.is_empty() {
+                "There is no other run of this solution to compare with yet."
+            } else {
+                "Pick a run to compare with. When an earlier run has the same title, it is chosen for you."
+            })
+            .weak(),
+        );
+        return;
+    };
+    ui.add_space(4.0);
+
+    // --- Summary -------------------------------------------------------
+    let now = Utc::now();
+    let tokens = |r: &Run| r.totals.input_tokens + r.totals.output_tokens;
+    egui::Grid::new("compare_summary").spacing([24.0, 4.0]).show(ui, |ui| {
+        for heading in ["", "This run", "Other run", "Change"] {
+            ui.label(RichText::new(heading).weak());
+        }
+        ui.end_row();
+
+        ui.label("Result");
+        ui.label(RichText::new(run.result_label()).color(level_color(run.result_level())));
+        ui.label(RichText::new(other.result_label()).color(level_color(other.result_level())));
+        ui.label(if run.result_label() == other.result_label() {
+            RichText::new("same").weak()
+        } else {
+            RichText::new("different").color(WARN)
+        });
+        ui.end_row();
+
+        // (label, this, other, formatter). A lower number is better for all of them.
+        let rows: [(&str, f64, f64, fn(f64) -> String); 4] = [
+            ("Time", run.elapsed_s(now), other.elapsed_s(now), fmt_secs),
+            ("Steps", run.steps.len() as f64, other.steps.len() as f64, |v| format!("{v:.0}")),
+            ("Errors", run.totals.errors as f64, other.totals.errors as f64, |v| format!("{v:.0}")),
+            ("Tokens", tokens(run), tokens(other), fmt_count),
+        ];
+        for (label, this, that, fmt) in rows {
+            ui.label(label);
+            ui.label(fmt(this));
+            ui.label(fmt(that));
+            let delta = this - that;
+            ui.label(if delta.abs() < 1e-9 {
+                RichText::new("same").weak()
+            } else {
+                let sign = if delta > 0.0 { "+" } else { "−" };
+                RichText::new(format!("{sign}{}", fmt(delta.abs()))).color(if delta < 0.0 { GOOD } else { WARN })
+            });
+            ui.end_row();
+        }
+
+        ui.label("Started");
+        ui.label(local_time(run.started));
+        ui.label(local_time(other.started));
+        ui.end_row();
+    });
+    let attrs = diff::attr_changes(run, other);
+    if !attrs.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("What differed in the setup:").weak());
+            let none = || "(not set)".to_string();
+            for (name, this, that) in &attrs {
+                ui.label(format!(
+                    "{name}: {} → {}",
+                    that.clone().unwrap_or_else(none),
+                    this.clone().unwrap_or_else(none)
+                ));
+            }
+        });
+    }
+    ui.separator();
+
+    // --- Steps, lined up -----------------------------------------------
+    if pairs.is_empty() {
+        ui.label(RichText::new("Neither run has finished steps.").weak());
+        return;
+    }
+
+    let text_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+    rows_take_the_pointer(ui);
+    TableBuilder::new(ui)
+        .striped(true)
+        .sense(egui::Sense::click())
+        .min_scrolled_height(0.0) // never spill over the detail panel docked below
+        .column(Column::initial(200.0).at_least(100.0).clip(true).resizable(true))
+        .column(Column::exact(70.0))
+        .column(Column::exact(90.0))
+        .column(Column::exact(90.0))
+        .column(Column::exact(90.0))
+        .column(Column::exact(120.0))
+        .column(Column::remainder().clip(true))
+        .header(22.0, |mut header| {
+            for title in ["Step", "Type", "This run", "Other run", "Change", "Tokens (this/other)", "Output"] {
+                header.col(|ui| {
+                    ui.label(RichText::new(title).strong());
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(text_height, pairs.len(), |mut row| {
+                let index = row.index();
+                let pair = &pairs[index];
+                row.set_selected(state.selected_pair == Some(index));
+                let any = pair.this.or(pair.other).expect("a pair has at least one step");
+                let duration = |step: Option<&store::Step>| match step {
+                    Some(step) if step.event.ok => RichText::new(fmt_ms(step.event.duration_ms)),
+                    Some(step) => RichText::new(format!("{} ✗", fmt_ms(step.event.duration_ms))).color(BAD),
+                    None => RichText::new("–").weak(),
+                };
+                let step_tokens = |step: Option<&store::Step>| {
+                    step.map(|s| {
+                        s.event.metrics.get("input_tokens").copied().unwrap_or(0.0)
+                            + s.event.metrics.get("output_tokens").copied().unwrap_or(0.0)
+                    })
+                    .filter(|total| *total > 0.0)
+                    .map_or("–".to_string(), fmt_count)
+                };
+                row.col(|ui| {
+                    ui.label(pair.name());
+                });
+                row.col(|ui| {
+                    ui.label(RichText::new(any.event.step_type.label()).color(step_color(any.event.step_type)));
+                });
+                row.col(|ui| {
+                    ui.label(duration(pair.this));
+                });
+                row.col(|ui| {
+                    ui.label(duration(pair.other));
+                });
+                row.col(|ui| {
+                    ui.label(match pair.extra_ms() {
+                        // Small differences in timing are noise.
+                        Some(extra) if extra.abs() < 50.0 => RichText::new("≈ same").weak(),
+                        Some(extra) if extra > 0.0 => RichText::new(format!("+{}", fmt_ms(extra))).color(WARN),
+                        Some(extra) => RichText::new(format!("−{}", fmt_ms(-extra))).color(GOOD),
+                        None => RichText::new(""),
+                    });
+                });
+                row.col(|ui| {
+                    ui.label(format!("{} / {}", step_tokens(pair.this), step_tokens(pair.other)));
+                });
+                row.col(|ui| {
+                    ui.label(match (pair.same_output(), pair.this.is_some()) {
+                        (Some(true), _) => RichText::new("same").weak(),
+                        (Some(false), _) => RichText::new("different").color(WARN),
+                        (None, true) => RichText::new("only in this run").color(RUNNING),
+                        (None, false) => RichText::new("only in the other run").color(RUNNING),
+                    });
+                });
+                if row.response().clicked() {
+                    state.selected_pair = Some(index);
+                }
+            });
+        });
 }
 
 /// For tables and lists whose rows are clickable. Text in egui can normally
@@ -903,6 +1228,74 @@ fn live_view(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
 /// so the whole row responds. The detail panels keep selectable text.
 fn rows_take_the_pointer(ui: &mut egui::Ui) {
     ui.style_mut().interaction.selectable_labels = false;
+}
+
+/// "What failed": the failed cases grouped by reason and by tag. Clicking a
+/// reason or a tag narrows the case table to it.
+fn what_failed(ui: &mut egui::Ui, run: &Run, baseline: Option<&Run>, state: &mut EvalState) {
+    let groups = store::failure_groups(run, baseline);
+    if groups.is_empty() {
+        return;
+    }
+    let tags = store::failures_by_tag(run, baseline);
+    let failed = run.cases.iter().filter(|case| !case.event.passed).count();
+    let versus = |now: usize, before: Option<usize>| match before {
+        None => RichText::new(""),
+        Some(before) if now > before => RichText::new(format!("+{} vs baseline", now - before)).color(BAD),
+        Some(before) if now < before => RichText::new(format!("−{} vs baseline", before - now)).color(GOOD),
+        Some(_) => RichText::new("same as baseline").weak(),
+    };
+
+    egui::CollapsingHeader::new(format!("What failed ({failed} of {} cases)", run.cases.len()))
+        .id_salt("what_failed")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.columns(2, |columns| {
+                let ui = &mut columns[0];
+                ui.label(RichText::new("By reason").small().weak());
+                egui::ScrollArea::vertical().id_salt("by_reason").max_height(132.0).show(ui, |ui| {
+                    egui::Grid::new("failure_reasons").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                        for group in &groups {
+                            let selected = state.reason.as_deref() == Some(group.reason.as_str());
+                            if ui.selectable_label(selected, one_line(&group.reason, 60)).clicked() {
+                                state.reason = if selected { None } else { Some(group.reason.clone()) };
+                                state.show = Show::All;
+                            }
+                            let count = group.cases.len();
+                            ui.label(format!("{count} case{}", if count == 1 { "" } else { "s" }));
+                            ui.label(versus(count, group.in_baseline).small());
+                            ui.end_row();
+                        }
+                    });
+                });
+
+                let ui = &mut columns[1];
+                ui.label(RichText::new("By tag").small().weak());
+                if tags.is_empty() {
+                    ui.label(RichText::new("The failed cases have no tags.").weak());
+                }
+                egui::ScrollArea::vertical().id_salt("by_tag").max_height(132.0).show(ui, |ui| {
+                    egui::Grid::new("failure_tags").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                        for row in &tags {
+                            if ui.selectable_label(state.filter == row.tag, &row.tag).clicked() {
+                                state.filter = if state.filter == row.tag { String::new() } else { row.tag.clone() };
+                                state.show = Show::Failures;
+                                state.reason = None;
+                            }
+                            ui.label(format!("{} of {} failed", row.failed, row.cases));
+                            ui.label(versus(row.failed, row.failed_in_baseline).small());
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+            ui.label(
+                RichText::new("Click a reason or a tag to see only those cases. A case that failed for two reasons is counted under both.")
+                    .small()
+                    .weak(),
+            );
+        });
+    ui.add_space(4.0);
 }
 
 /// A small "label over value" readout.
@@ -1047,6 +1440,7 @@ fn steps_section(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
     TableBuilder::new(ui)
         .striped(true)
         .sense(egui::Sense::click())
+        .min_scrolled_height(0.0) // never spill over the detail panel docked below
         .column(Column::exact(64.0))
         .column(Column::exact(70.0))
         .column(Column::initial(220.0).at_least(100.0).clip(true).resizable(true))
@@ -1312,6 +1706,8 @@ fn eval_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut EvalState)
     });
     ui.add_space(4.0);
 
+    what_failed(ui, run, baseline, state);
+
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.filter)
@@ -1324,13 +1720,20 @@ fn eval_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut EvalState)
             ui.selectable_value(&mut state.show, Show::Regressions, "Regressions");
             ui.selectable_value(&mut state.show, Show::Improvements, "Improvements");
         });
+        if let Some(reason) = state.reason.clone() {
+            ui.separator();
+            ui.label(RichText::new(format!("Failed on: {reason}")).color(WARN));
+            if ui.small_button("✕ clear").clicked() {
+                state.reason = None;
+            }
+        }
     });
     if baseline.is_none() && matches!(state.show, Show::Regressions | Show::Improvements) {
         state.show = Show::All;
     }
     ui.separator();
 
-    let mut visible = filter_rows(&rows, &state.filter, state.show);
+    let mut visible = filter_rows(&rows, &state.filter, state.show, state.reason.as_deref());
     sort_rows(&mut visible, state.sort, state.ascending);
 
     // Detail of the selected case, docked at the bottom.
@@ -1355,6 +1758,26 @@ fn eval_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut EvalState)
                 });
                 if let Some(error) = &case.error {
                     ui.label(RichText::new(error).color(BAD));
+                }
+                if !case.passed && !case.failures.is_empty() {
+                    ui.label(RichText::new(format!("Failed on: {}", case.failures.join(", "))).color(WARN));
+                }
+                // When both outputs are JSON, say which fields moved since the baseline.
+                let moved = row
+                    .baseline
+                    .and_then(|base| diff::json_diff(base.event.output.as_deref()?, case.output.as_deref()?))
+                    .filter(|changes| !changes.is_empty());
+                if let Some(changes) = moved {
+                    let shown: Vec<String> = changes
+                        .iter()
+                        .take(6)
+                        .map(|c| {
+                            let text = |v: &Option<String>| v.as_deref().map_or("(absent)".to_string(), |v| one_line(v, 30));
+                            format!("{}: {} → {}", c.path, text(&c.old), text(&c.new))
+                        })
+                        .collect();
+                    let more = if changes.len() > 6 { format!("  (+{} more)", changes.len() - 6) } else { String::new() };
+                    ui.label(RichText::new(format!("Changed since baseline: {}{more}", shown.join("   "))).weak());
                 }
                 let mut columns = vec![
                     ("Input", case.input.as_deref()),
@@ -1392,6 +1815,7 @@ fn eval_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut EvalState)
     TableBuilder::new(ui)
         .striped(true)
         .sense(egui::Sense::click())
+        .min_scrolled_height(0.0) // never spill over the detail panel docked below
         .column(Column::initial(200.0).at_least(90.0).clip(true).resizable(true))
         .column(Column::exact(64.0))
         .column(Column::exact(64.0))
@@ -1518,9 +1942,12 @@ fn delta_stat(
     ui.add_space(18.0);
 }
 
-fn filter_rows<'a>(rows: &[CaseRow<'a>], filter: &str, show: Show) -> Vec<CaseRow<'a>> {
+fn filter_rows<'a>(rows: &[CaseRow<'a>], filter: &str, show: Show, reason: Option<&str>) -> Vec<CaseRow<'a>> {
     let needle = filter.trim().to_lowercase();
     rows.iter()
+        .filter(|row| {
+            reason.is_none_or(|reason| store::failure_reasons(&row.case.event).iter().any(|r| r == reason))
+        })
         .filter(|row| match show {
             Show::All => true,
             Show::Failures => !row.case.event.passed,
@@ -1739,13 +2166,16 @@ mod tests {
     fn filters_eval_rows() {
         let store = eval_store();
         let rows = store::compare(&store.runs["new"], Some(&store.runs["old"]));
-        assert_eq!(ids(&filter_rows(&rows, "", Show::All)), ["a", "b", "c", "d"]);
-        assert_eq!(ids(&filter_rows(&rows, "", Show::Failures)), ["b"]);
-        assert_eq!(ids(&filter_rows(&rows, "", Show::Regressions)), ["b"]);
-        assert_eq!(ids(&filter_rows(&rows, "", Show::Improvements)), ["c"]);
-        assert_eq!(ids(&filter_rows(&rows, "T-C", Show::All)), ["c"]); // tag, any case
-        assert_eq!(ids(&filter_rows(&rows, "answer for d", Show::All)), ["d"]);
-        assert!(filter_rows(&rows, "zzz", Show::All).is_empty());
+        assert_eq!(ids(&filter_rows(&rows, "", Show::All, None)), ["a", "b", "c", "d"]);
+        assert_eq!(ids(&filter_rows(&rows, "", Show::Failures, None)), ["b"]);
+        assert_eq!(ids(&filter_rows(&rows, "", Show::Regressions, None)), ["b"]);
+        assert_eq!(ids(&filter_rows(&rows, "", Show::Improvements, None)), ["c"]);
+        assert_eq!(ids(&filter_rows(&rows, "T-C", Show::All, None)), ["c"]); // tag, any case
+        assert_eq!(ids(&filter_rows(&rows, "answer for d", Show::All, None)), ["d"]);
+        assert!(filter_rows(&rows, "zzz", Show::All, None).is_empty());
+        // Narrowing to one failure reason: "b" failed without naming one.
+        assert_eq!(ids(&filter_rows(&rows, "", Show::All, Some(store::NO_REASON))), ["b"]);
+        assert!(filter_rows(&rows, "", Show::All, Some("something else")).is_empty());
     }
 
     #[test]
