@@ -12,6 +12,7 @@ egui_plot = "0.39.0"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+ureq = "3.6.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

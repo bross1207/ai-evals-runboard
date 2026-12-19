@@ -156,6 +156,25 @@ with runboard.step("answer", "llm", model=MODEL_NAME) as step:
     step.set_usage(output_tokens=count)
 ```
 
+To be able to run a call again later with a changed prompt or model
+(Runboard's Lab tab), record the whole request too:
+
+```python
+messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
+with runboard.step("answer", "llm", input=prompt, model=MODEL_NAME) as step:
+    response = client.chat(model=MODEL_NAME, messages=messages, temperature=0)
+    step.record_request(messages, temperature=0)
+    step.output = response.text
+    step.usage_from(response)
+```
+
+- `input` stays what you read in the step's detail; the request is what
+  gets replayed. A long system prompt is written to the file once per run,
+  however many calls use it.
+- Images are left out, so a replayed vision call only has its text.
+- The request is stored as plain text like everything else. If it can hold
+  secrets or personal data you would not want on disk, don't record it.
+
 Name the model on the step whenever a run uses more than one. The Trends
 tab's "Model calls" table groups by it. These metric names get totals and
 formatting in Runboard:
@@ -325,6 +344,7 @@ complete line at a time. SPEC.md has every field and a checklist, and
 - [ ] One `Run` per execution, with a fixed solution name
 - [ ] Each model call and tool call marked as a step with the right type
 - [ ] Token counts and the model name on model steps
+- [ ] The full request recorded on model steps, if you want to replay them in the Lab
 - [ ] Nothing secret in inputs, outputs, attributes or logs
 - [ ] An outcome and level set, if the program has its own result states
 - [ ] A run shows up in Runboard and ends as `ok`

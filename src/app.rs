@@ -14,14 +14,15 @@ use egui_plot::{Bar, BarChart, GridInput, GridMark, Line, Plot, PlotPoints, Poin
 use crate::diff::{self, LineKind};
 use crate::event::{Level, RunType, StepType};
 use crate::host;
+use crate::lab_view::LabView;
 use crate::store::{self, CaseRow, Change, Run, Status, Store};
 use crate::trends::{self, Range, Trends};
 use crate::watcher::{Update, Watcher};
 
-const GOOD: Color32 = Color32::from_rgb(110, 200, 120);
-const BAD: Color32 = Color32::from_rgb(235, 90, 80);
-const WARN: Color32 = Color32::from_rgb(240, 180, 60);
-const RUNNING: Color32 = Color32::from_rgb(90, 170, 250);
+pub(crate) const GOOD: Color32 = Color32::from_rgb(110, 200, 120);
+pub(crate) const BAD: Color32 = Color32::from_rgb(235, 90, 80);
+pub(crate) const WARN: Color32 = Color32::from_rgb(240, 180, 60);
+pub(crate) const RUNNING: Color32 = Color32::from_rgb(90, 170, 250);
 
 const LIVENESS_CHECK_EVERY: Duration = Duration::from_secs(2);
 
@@ -58,6 +59,7 @@ enum Tab {
     Live,
     Evals,
     Trends,
+    Lab,
 }
 
 struct TrendState {
@@ -81,6 +83,8 @@ struct LiveState {
     compare_with: Option<String>,
     /// Which row of the comparison has its details open.
     selected_pair: Option<usize>,
+    /// Set when "Open in Lab" is clicked on a step; the app acts on it.
+    open_in_lab: Option<usize>,
     /// In those details: compare the steps' inputs instead of their outputs.
     compare_inputs: bool,
 }
@@ -131,6 +135,7 @@ pub struct RunboardApp {
     attention_only: bool,
     tab: Tab,
     trends: TrendState,
+    lab: LabView,
     live: LiveState,
     evals: EvalState,
 }
@@ -154,11 +159,13 @@ impl RunboardApp {
             attention_only: false,
             tab: Tab::Live,
             trends: TrendState { solution: None, range: Range::Week },
+            lab: LabView::new(cc.egui_ctx.clone()),
             live: LiveState {
                 section: LiveSection::Steps,
                 selected_step: None,
                 compare_with: None,
                 selected_pair: None,
+                open_in_lab: None,
                 compare_inputs: false,
             },
             evals: EvalState {
@@ -224,7 +231,7 @@ impl RunboardApp {
     /// because it just arrived. Only a click leaves the Trends tab.
     fn select(&mut self, id: String, clicked: bool) {
         let Some(run) = self.store.runs.get(&id) else { return };
-        if clicked || self.tab != Tab::Trends {
+        if clicked || !matches!(self.tab, Tab::Trends | Tab::Lab) {
             self.tab = match run.run_type() {
                 RunType::Agent => Tab::Live,
                 RunType::Eval => Tab::Evals,
@@ -369,9 +376,14 @@ impl RunboardApp {
             ui.selectable_value(&mut self.tab, Tab::Live, "Live");
             ui.selectable_value(&mut self.tab, Tab::Evals, "Evals");
             ui.selectable_value(&mut self.tab, Tab::Trends, "Trends");
+            ui.selectable_value(&mut self.tab, Tab::Lab, "Lab");
             ui.separator();
             if self.tab == Tab::Trends {
                 ui.label(RichText::new("Across runs").strong());
+                return;
+            }
+            if self.tab == Tab::Lab {
+                ui.label(RichText::new("Run a model call again, with changes").strong());
                 return;
             }
             let Some(run) = run else { return };
@@ -394,6 +406,11 @@ impl RunboardApp {
             trends_view(ui, &self.store, &mut self.trends);
             return;
         }
+        if self.tab == Tab::Lab {
+            ui.separator();
+            self.lab.show(ui, &self.folder, self.hostname.as_deref());
+            return;
+        }
         let Some(run) = run else {
             ui.separator();
             ui.centered_and_justified(|ui| {
@@ -413,9 +430,16 @@ impl RunboardApp {
         ui.separator();
 
         match self.tab {
-            Tab::Live => live_view(ui, run, &self.store, &mut self.live),
+            Tab::Live => {
+                live_view(ui, run, &self.store, &mut self.live);
+                // "Open in Lab" was clicked on one of this run's steps.
+                if let Some(step) = self.live.open_in_lab.take().and_then(|index| run.steps.get(index)) {
+                    self.lab.open(run, &step.event);
+                    self.tab = Tab::Lab;
+                }
+            }
             Tab::Evals => eval_view(ui, run, &self.store, &mut self.evals),
-            Tab::Trends => {}
+            Tab::Trends | Tab::Lab => {}
         }
     }
 }
@@ -925,7 +949,7 @@ fn live_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut LiveState)
 
 /// Two texts compared. JSON objects are compared field by field; anything
 /// else line by line. `old` is the other run's text, `new` is this run's.
-fn diff_view(ui: &mut egui::Ui, id: &str, old: Option<&str>, new: Option<&str>) {
+pub(crate) fn diff_view(ui: &mut egui::Ui, id: &str, old: Option<&str>, new: Option<&str>) {
     let (Some(old), Some(new)) = (old, new) else {
         // Only one side exists: just show it.
         match old.or(new) {
@@ -1419,6 +1443,14 @@ fn steps_section(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
                     ui.label(fmt_ms(step.event.duration_ms));
                     if let Some(model) = &step.event.model {
                         ui.label(model);
+                    }
+                    if step.event.step_type == StepType::Llm
+                        && ui
+                            .button("Open in Lab")
+                            .on_hover_text("Run this model call again with a changed prompt or model, and compare the replies.")
+                            .clicked()
+                    {
+                        state.open_in_lab = state.selected_step;
                     }
                     for (name, value) in &step.event.metrics {
                         ui.label(RichText::new(format!("{name}: {}", fmt_number(*value))).weak());
@@ -2058,7 +2090,7 @@ fn fmt_secs(seconds: f64) -> String {
     }
 }
 
-fn fmt_ms(ms: f64) -> String {
+pub(crate) fn fmt_ms(ms: f64) -> String {
     if ms < 1000.0 {
         format!("{ms:.0} ms")
     } else {
@@ -2067,7 +2099,7 @@ fn fmt_ms(ms: f64) -> String {
 }
 
 /// 950 -> "950", 12_400 -> "12.4k", 3_200_000 -> "3.2M"
-fn fmt_count(value: f64) -> String {
+pub(crate) fn fmt_count(value: f64) -> String {
     if value < 1000.0 {
         format!("{value:.0}")
     } else if value < 1_000_000.0 {

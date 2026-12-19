@@ -39,6 +39,11 @@ pub enum Body {
         step_type: StepType,
     },
     Metric(BTreeMap<String, f64>),
+    /// A long text shared by several requests in the run (SPEC.md §3.8).
+    Prompt {
+        id: String,
+        text: String,
+    },
     Log {
         level: String,
         message: String,
@@ -99,6 +104,8 @@ pub struct StepEvent {
     pub span: Option<String>,
     /// The model that did this step, when the step says so.
     pub model: Option<String>,
+    /// Everything that was sent to the model, when the step recorded it.
+    pub request: Option<Request>,
     pub input: Option<String>,
     pub output: Option<String>,
     pub metrics: BTreeMap<String, f64>,
@@ -122,6 +129,68 @@ pub struct CaseEvent {
 
 /// The JSON shape of a line. Every kind-specific field is optional here;
 /// `parse_line` decides what each kind needs.
+/// The whole request of a model call (SPEC.md §3.3), kept so the call can
+/// be run again.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Request {
+    pub model: Option<String>,
+    pub messages: Vec<Message>,
+    /// Settings sent with the request: temperature, max_tokens and so on.
+    pub params: BTreeMap<String, Value>,
+    pub images_omitted: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+    /// Set while `content` still has to be filled in from the `prompt`
+    /// event with this id. None once it has been, or if it never needed to be.
+    pub prompt: Option<String>,
+}
+
+impl Request {
+    /// Reads a `request` object leniently. None if it has no usable messages.
+    fn parse(value: &Value) -> Option<Request> {
+        let messages: Vec<Message> = value
+            .get("messages")?
+            .as_array()?
+            .iter()
+            .filter_map(|message| {
+                let role = message.get("role")?.as_str()?.to_string();
+                let prompt = message.get("prompt").and_then(Value::as_str).map(str::to_string);
+                let content = match message.get("content") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(Value::Null) | None => String::new(),
+                    Some(other) => as_text(other),
+                };
+                Some(Message { role, content, prompt })
+            })
+            .collect();
+        if messages.is_empty() {
+            return None;
+        }
+        Some(Request {
+            model: value.get("model").and_then(Value::as_str).map(str::to_string),
+            messages,
+            params: value
+                .get("params")
+                .and_then(Value::as_object)
+                .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
+            images_omitted: value.get("images_omitted").and_then(Value::as_u64).unwrap_or(0),
+            truncated: value.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    /// Whether replaying this would send what was originally sent: nothing
+    /// cut, no images left out, and every shared prompt found.
+    pub fn is_complete(&self) -> bool {
+        !self.truncated && self.images_omitted == 0 && self.messages.iter().all(|m| m.prompt.is_none())
+    }
+}
+
 /// Limits on `eval.case` failure names (SPEC.md §3.7).
 pub const MAX_FAILURE_CHARS: usize = 80;
 pub const MAX_FAILURES: usize = 30;
@@ -170,6 +239,9 @@ struct Raw {
     duration_ms: Option<f64>,
     span: Option<String>,
     model: Option<String>,
+    request: Option<Value>,
+    id: Option<String>,
+    text: Option<String>,
     input: Option<Value>,
     output: Option<Value>,
     expected: Option<Value>,
@@ -238,6 +310,7 @@ pub fn parse_line(line: &str) -> Result<Event, String> {
             error: raw.error,
             span: raw.span,
             model: raw.model.filter(|model| !model.trim().is_empty()),
+            request: raw.request.as_ref().and_then(Request::parse),
             input: raw.input.as_ref().map(as_text),
             output: raw.output.as_ref().map(as_text),
             metrics,
@@ -279,6 +352,10 @@ pub fn parse_line(line: &str) -> Result<Event, String> {
                 metrics,
             })
         }
+        "prompt" => Body::Prompt {
+            id: raw.id.ok_or("prompt without id")?,
+            text: raw.text.unwrap_or_default(),
+        },
         other => Body::Unknown(other.to_string()),
     };
 

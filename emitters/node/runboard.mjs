@@ -95,18 +95,21 @@ export class Run {
   }
 
   // Times `fn` and emits a step when it settles. `fn` receives an object on
-  // which it can set `output`, `metrics` and `model`. `model` names the model
+  // which it can set `output`, `metrics`, `model` and `request`. `request` is
+  // the whole call ({ model, messages: [{ role, content }], params }), kept so
+  // Runboard's Lab tab can run it again; leave out images and secrets. `model` names the model
   // an llm step used.
   async step(name, stepType, { input, parent, announce = true, model } = {}, fn) {
     const span = `s${++this.spans}`;
-    const step = { span, output: undefined, metrics: undefined, model };
+    const step = { span, output: undefined, metrics: undefined, model, request: undefined };
     if (announce) this.emit("step.start", { span, name, step_type: stepType, parent, model });
     const started = performance.now();
     const finish = (status, error) =>
       this.emit("step", {
         span, parent, name, step_type: stepType, model: step.model,
         duration_ms: Math.round((performance.now() - started) * 10) / 10,
-        status, error, input: text(input), output: text(step.output), metrics: step.metrics,
+        status, error, input: text(input), output: text(step.output), request: step.request,
+        metrics: step.metrics,
       });
     try {
       const result = await fn(step);

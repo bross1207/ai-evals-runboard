@@ -49,7 +49,30 @@
           "error": { "type": "string" },
           "span": { "type": "string" },
           "parent": { "type": "string" },
-          "model": { "type": "string", "minLength": 1 }
+          "model": { "type": "string", "minLength": 1 },
+          "request": {
+            "type": "object",
+            "required": ["messages"],
+            "properties": {
+              "model": { "type": "string" },
+              "messages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["role"],
+                  "properties": {
+                    "role": { "type": "string" },
+                    "content": { "type": "string" },
+                    "prompt": { "type": "string" }
+                  },
+                  "oneOf": [{ "required": ["content"] }, { "required": ["prompt"] }]
+                }
+              },
+              "params": { "type": "object" },
+              "images_omitted": { "type": "integer", "minimum": 1 },
+              "truncated": { "type": "boolean" }
+            }
+          }
         }
       }
     },
@@ -79,6 +102,16 @@
         "properties": {
           "level": { "enum": ["debug", "info", "warn", "error"] },
           "message": { "type": "string" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "prompt" } } },
+      "then": {
+        "required": ["id", "text"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "text": { "type": "string" }
         }
       }
     },

@@ -132,11 +132,30 @@ when the work completes.
 | `model` | string | no | The model that did the work, for `llm` steps. Needed when a run uses more than one model; otherwise viewers fall back to `attrs.model` of the run. |
 | `input` | string | no | What went in (prompt, tool arguments). See section 5. |
 | `output` | string | no | What came out (completion, tool result). See section 5. |
+| `request` | object | no | For `llm` steps: the whole request, so the call can be replayed. See below. |
 | `metrics` | object | no | For `llm` steps, use `input_tokens`, `output_tokens` and `cost_usd` when known, and `ttft_ms` and `tokens_per_sec` when measured. |
 
 ```json
 {"v":1,"ts":"2026-12-16T21:54:05.870Z","run":"20261216-215403-k3f9","kind":"step","name":"plan","step_type":"llm","duration_ms":2710,"status":"ok","input":"You are an invoice agent...","output":"1. List the files...","metrics":{"input_tokens":812,"output_tokens":164,"cost_usd":0.0031}}
 ```
+
+**`request`.** `input` is for reading: usually the last message, cut to
+16,000 characters. `request` is for replaying: everything that was sent.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `messages` | array | yes | The chat messages in order. Each has a `role` (`system`, `user`, `assistant`, ...) and either `content` (a string) or `prompt` (the `id` of a `prompt` event earlier in the run, section 3.8). |
+| `model` | string | no | The model the request named. |
+| `params` | object | no | Settings sent with it: `temperature`, `max_tokens` and so on. |
+| `images_omitted` | integer | no | How many images the request carried that were not recorded. |
+| `truncated` | boolean | no | `true` if the messages were cut, so a replay would not be faithful. |
+
+```json
+{"v":1,"ts":"2026-12-16T21:54:05.870Z","run":"20261216-215403-k3f9","kind":"step","name":"plan","step_type":"llm","model":"qwen3.8:27b","duration_ms":2710,"status":"ok","request":{"model":"qwen3.8:27b","messages":[{"role":"system","prompt":"p1"},{"role":"user","content":"Process the March invoices."}],"params":{"temperature":0}}}
+```
+
+Emitters SHOULD keep a request whole (the bundled ones allow 200,000
+characters) and MUST NOT record images or secrets in it.
 
 ### 3.4 `step.start` (optional)
 
@@ -214,6 +233,21 @@ the first line of its `error`, if it has one.
 
 ```json
 {"v":1,"ts":"2026-12-16T22:10:44.100Z","run":"20261216-221030-p7qd","kind":"eval.case","case":"inv-007-phone-photo","passed":false,"score":0.81,"tags":["vision"],"failures":["payment_terms","subtotal"]}
+```
+
+### 3.8 `prompt` (optional)
+
+A long text that many requests in the run share, written once: typically
+the system prompt. Requests refer to it by `id` (section 3.3). It MUST
+appear in the file before the first step that refers to it.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `id` | string | yes | Unique within the run, e.g. `"p1"`. |
+| `text` | string | yes | The full text. Not subject to the 16,000-character cut. |
+
+```json
+{"v":1,"ts":"2026-12-16T21:54:03.150Z","run":"20261216-215403-k3f9","kind":"prompt","id":"p1","text":"You are an invoice agent. Return only JSON..."}
 ```
 
 ## 4. Well-known metric names

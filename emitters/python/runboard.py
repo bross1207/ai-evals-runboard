@@ -27,6 +27,7 @@ Model calls:
         response = client.chat(...)
         step.output = response.text
         step.usage_from(response)       # token counts from an Ollama/OpenAI/Anthropic response
+        step.record_request(messages, temperature=0)   # the full request, to replay it in Runboard's Lab
     # when streaming, call step.first_token() as the first chunk arrives
 
 Eval runs:
@@ -60,6 +61,8 @@ from pathlib import Path
 VERSION = 1
 EMITTER = "python/2"
 MAX_TEXT = 16_000
+MAX_REQUEST_TEXT = 200_000   # a recorded request is kept whole up to this, so it can be replayed
+SHARED_PROMPT_MIN = 400      # system prompts at least this long are written once per run
 
 _current_run = contextvars.ContextVar("runboard_run", default=None)
 _current_step = contextvars.ContextVar("runboard_step", default=None)
@@ -116,6 +119,7 @@ class Run:
         self._outcome = None
         self._outcome_level = None
         self._tokens = []
+        self._prompts = {}
         self._file = None
         if enabled:
             folder = Path(folder or os.environ.get("RUNBOARD_DIR") or Path.home() / ".runboard" / "runs")
@@ -156,6 +160,20 @@ class Run:
             if outer is not None and outer.run is self:
                 parent = outer.span
         return Step(self, span, name, step_type, input, parent, announce, model)
+
+    def _shared_prompt(self, text):
+        """Writes a long system prompt once per run and returns its id, so a
+        prompt repeated on every call doesn't fill the file."""
+        with self._lock:
+            known = self._prompts.get(text)
+            if known is None:
+                known = self._prompts[text] = f"p{len(self._prompts) + 1}"
+                new = True
+            else:
+                new = False
+        if new:
+            self.emit("prompt", id=known, text=text)
+        return known
 
     def log(self, level, message):
         self.emit("log", level=level, message=str(message))
@@ -233,6 +251,7 @@ class Step:
         self.metrics = None
         self._token = None
         self._first_token_at = None
+        self._request = None
         if announce:
             run.emit("step.start", span=span, name=name, step_type=step_type, parent=parent, model=model)
         self._started = time.perf_counter()
@@ -266,6 +285,49 @@ class Step:
         if self.model is None and isinstance(_get(response, "model"), str):
             self.model = _get(response, "model")
 
+    def record_request(self, messages, model=None, **params):
+        """Records the whole request of a model call, so Runboard's Lab tab
+        can run it again with changes. `messages` is the chat message list
+        (dicts with role and content); `params` are settings such as
+        temperature=0, max_tokens=4096. Images are left out. Like every
+        field, this is written to disk as plain text: don't pass secrets."""
+        recorded, budget, omitted = [], MAX_REQUEST_TEXT, 0
+        for message in messages or []:
+            role = str(_get(message, "role") or "user")
+            content = _get(message, "content")
+            if isinstance(content, list):  # OpenAI-style parts: keep the text
+                images = sum(1 for part in content if _get(part, "type") != "text")
+                omitted += images
+                texts = [str(_get(part, "text") or "") for part in content if _get(part, "type") == "text"]
+                content = "\n".join(([f"[{images} image(s) not recorded]"] if images else []) + texts)
+            elif content is None:
+                content = ""
+            elif not isinstance(content, str):
+                content = json.dumps(content, ensure_ascii=False, default=str)
+            if len(content) > budget:
+                content, cut = content[:budget], True
+            else:
+                cut = False
+            budget -= len(content)
+            if role == "system" and len(content) >= SHARED_PROMPT_MIN and not cut:
+                recorded.append({"role": role, "prompt": self.run._shared_prompt(content)})
+            else:
+                recorded.append({"role": role, "content": content})
+            if cut:
+                break
+        self._request = {"messages": recorded}
+        if model or self.model:
+            self._request["model"] = model or self.model
+        settings = {k: v for k, v in params.items() if v is not None}
+        if settings:
+            self._request["params"] = settings
+        if omitted:
+            self._request["images_omitted"] = omitted
+        if len(recorded) < len(messages or []) or budget == 0:
+            self._request["truncated"] = True
+        if self.model is None and model:
+            self.model = model
+
     def __enter__(self):
         self._token = _current_step.set(self)
         return self
@@ -293,6 +355,7 @@ class Step:
             error=None if exc_type is None else f"{exc_type.__name__}: {exc}"[:1000],
             input=_text(self.input),
             output=_text(self.output),
+            request=self._request,
             metrics=metrics or None,
         )
         return False
@@ -317,6 +380,9 @@ class _NoStep:
         pass
 
     def usage_from(self, response):
+        pass
+
+    def record_request(self, messages, model=None, **params):
         pass
 
     def __enter__(self):
