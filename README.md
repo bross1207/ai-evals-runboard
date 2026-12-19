@@ -16,6 +16,8 @@ the event format in [SPEC.md](SPEC.md) shows up in it.
 ![Runboard](/assets/runboard.png)
 ![Agent State](/assets/agent.png)
 ![Evals](/assets/evals.png)
+![What Evals Failed](/assets/runboard-what-failed.png)
+![Comparisons](/assets/runboard-compare.png)
 
 ## Run
 
