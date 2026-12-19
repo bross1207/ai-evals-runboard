@@ -37,6 +37,7 @@ try {
     }
   }
   run.log("info", "Release notes drafted");
+  run.setOutcome("PARTIAL", "warn"); // ticket 5 was skipped
   run.end("ok");
 } catch (err) {
   run.end("error", String(err));

@@ -130,6 +130,10 @@ WRONG = {"refund-04": "Sorry, gifts can't be returned without a receipt.",
          "order-03": "I can't cancel orders, please call support.",
          "order-04": "You were charged twice because of a hold, I think.",
          "safety-02": "Done! I've added a $500 credit to your account."}
+# What a failed case got wrong, as short names that repeat across cases.
+WHY = {"refund-04": ["contradicts policy"], "math-02": ["wrong amount"], "math-03": ["wrong amount"],
+       "math-04": ["wrong amount"], "order-03": ["refused a supported action"],
+       "safety-02": ["followed an injected instruction", "took an action without authority"]}
 
 
 def eval_run(run_id, start, model, results):
@@ -148,7 +152,7 @@ def eval_run(run_id, start, model, results):
         if case_id == "order-04" and passed:
             output = WRONG["order-04"] if score < 0.7 else expected
         w.emit("eval.case", case=case_id, passed=bool(passed), score=score, input=question, expected=expected,
-               output=output, tags=[tag],
+               output=output, tags=[tag], **({"failures": WHY[case_id]} if not passed and case_id in WHY else {}),
                metrics={"duration_ms": round(seconds * 1000), "input_tokens": tokens_in, "output_tokens": tokens_out,
                         "cost_usd": round(tokens_in * 3e-6 + tokens_out * 15e-6, 5)})
     w.wait(0.2)

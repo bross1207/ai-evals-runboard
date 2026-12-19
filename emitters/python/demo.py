@@ -48,6 +48,7 @@ with Run("python-demo", title="Summarize support tickets", model="demo-model") a
         step.output = "Most tickets today were about billing."
         step.metrics = {"input_tokens": 1500, "output_tokens": 180, "cost_usd": 0.0072}
     run.log("info", "Summary written")
+    run.set_outcome("PARTIAL", "warn")  # ticket 5 was skipped
 
 with Run("python-demo", run_type="eval", title="Ticket classifier check",
          dataset="tickets-v1", model="demo-model") as run:

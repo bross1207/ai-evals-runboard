@@ -124,7 +124,8 @@ fn main() {
             json!({"input_tokens": 2400, "output_tokens": 210, "cost_usd": 0.0098})))
     });
     run.emit("log", json!({"level": "info", "message": "Report written"}));
-    run.emit("run.end", json!({"status": "ok"}));
+    // `outcome` is optional: how the run came out, in this solution's terms.
+    run.emit("run.end", json!({"status": "ok", "outcome": "PARTIAL", "outcome_level": "warn"}));
 
     println!("Wrote run {}. Open Runboard to see it.", run.id);
 }

@@ -38,9 +38,9 @@ Before:
 
 ```python
 def handle(task):
-    plan = call_model(PLAN_PROMPT + task)
+    plan = make_plan(task)
     files = search_files(plan)
-    return call_model(ANSWER_PROMPT + files)
+    return answer(task, files)
 ```
 
 After:
@@ -49,66 +49,116 @@ After:
 from runboard import Run
 
 def handle(task):
-    with Run("my-agent", title=task[:80], model=MODEL_NAME) as run:
-        plan = call_model(PLAN_PROMPT + task)
+    with Run("my-agent", title=task[:80], model=MODEL_NAME):
+        plan = make_plan(task)
         files = search_files(plan)
-        return call_model(ANSWER_PROMPT + files)
+        return answer(task, files)
 ```
 
 - `"my-agent"` is the solution name. Runboard shows it on every run of this
   program, so pick one name per program and keep it.
 - `title` is the label for this particular run.
-- Any other keyword (`model=`, `git_sha=`, `host=`) is stored as an
-  attribute of the run.
+- Any other keyword (`model=`, `prompt_version=`) is stored as an attribute
+  of the run. The host name, process id and git commit are recorded for you.
 - When the block ends, the run is marked `ok`. If an exception escapes, it
   is marked `error` with the exception message, and the exception carries on
-  as before. Ctrl-C marks it `cancelled`.
+  as before. Ctrl-C marks it `cancelled`. If the program exits with the run
+  still open, it is ended as an error; if the program is killed outright,
+  Runboard notices the process is gone and shows the run as abandoned.
 
 Run the program now: a run appears in Runboard's left panel, with nothing
 inside it yet.
 
-## Step 3: wrap each piece of work in a step
+## Step 3: mark each piece of work as a step
 
 A step is one unit of work: a model call, a tool call, a search. Steps are
 what the Live tab's timeline and table show.
 
+While a `with Run(...)` block is open, any function can report to it. You
+don't pass the run around. The shortest way is a decorator:
+
 ```python
-with Run("my-agent", title=task[:80], model=MODEL_NAME) as run:
+import runboard
 
-    with run.step("plan", "llm", input=PLAN_PROMPT + task) as step:
-        plan, usage = call_model(PLAN_PROMPT + task)
-        step.output = plan
-        step.metrics = {"input_tokens": usage.input, "output_tokens": usage.output}
+@runboard.step("plan", "llm")
+def make_plan(task):
+    ...
 
-    with run.step("search_files", "tool", input={"query": plan}) as step:
-        files = search_files(plan)
-        step.output = f"{len(files)} files"
+@runboard.step("search_files", "tool")
+def search_files(plan):
+    ...
+```
+
+Use a block when you want to record what went in and what came out:
+
+```python
+def answer(task, files):
+    prompt = ANSWER_PROMPT + files
+    with runboard.step("answer", "llm", input=prompt, model=MODEL_NAME) as step:
+        response = client.chat(model=MODEL_NAME, messages=[...])
+        step.output = response.text
+        step.usage_from(response)
+        return response.text
 ```
 
 - First argument: a short name for what was done. Use the same name each
   time the same thing happens (`"classify"`, not `"classify ticket 7"`), so
-  they group in the timeline.
+  they group in the timeline. `@runboard.step` with no arguments uses the
+  function's name.
 - Second argument: `"llm"`, `"tool"`, `"retrieval"` or `"other"`. It sets
   the color and lane.
 - `input` and `step.output` are what you see when you click the step. Text
   or any JSON-style value. Long text is cut to 16,000 characters.
+- A step opened inside another step becomes its child automatically.
 - The step times itself. If the block raises, the step is recorded as an
   error and the exception continues.
-- A step shows as "in progress" from the moment the block starts.
+- Called when no run is open (a unit test, a script), all of this does
+  nothing, so instrumented functions still work everywhere.
 
-For a step inside another step (a tool call made during an agent turn),
-pass the outer step's id:
+`@runboard.step("name", capture=True)` also records the function's arguments
+and return value. Leave it off for functions that are passed secrets.
+
+**Threads.** A worker thread doesn't know which run is open. Wrap what you
+hand to it: `pool.submit(runboard.bind(work), item)`. Reporting from
+several threads into one run is safe.
+
+**Async.** `async with Run(...)`, `async with runboard.step(...)` and the
+decorator on `async def` functions all work.
+
+## Step 4: report tokens, speed and the model
+
+On a model step, give the model's name and the response:
 
 ```python
-with run.step("turn 1", "other") as turn:
-    with run.step("read_file", "tool", parent=turn.span, input=path) as step:
-        ...
+with runboard.step("answer", "llm", input=prompt, model="qwen3.8:27b") as step:
+    response = client.chat(...)
+    step.output = response.text
+    step.usage_from(response)
 ```
 
-## Step 4: report tokens, cost and speed
+`usage_from` reads token counts from the response shapes of Ollama's native
+API, OpenAI-style APIs (including Ollama's `/v1` endpoint and llama.cpp) and
+Anthropic's, as a dict or an SDK object. Ollama's native API also gives the
+generation speed. For anything else, set the numbers yourself:
 
-Set `step.metrics` on model steps. These names get totals and formatting in
-Runboard; use them when you have the numbers:
+```python
+step.set_usage(input_tokens=812, output_tokens=164, cost_usd=0.0031)
+```
+
+When you stream the reply, mark the first chunk and the step records time
+to first token and tokens per second:
+
+```python
+with runboard.step("answer", "llm", model=MODEL_NAME) as step:
+    for chunk in client.stream(...):
+        step.first_token()          # only the first call counts
+        text += chunk
+    step.set_usage(output_tokens=count)
+```
+
+Name the model on the step whenever a run uses more than one. The Trends
+tab's "Model calls" table groups by it. These metric names get totals and
+formatting in Runboard:
 
 | Name | Meaning |
 |---|---|
@@ -118,43 +168,39 @@ Runboard; use them when you have the numbers:
 | `ttft_ms` | time to first token |
 | `tokens_per_sec` | generation speed |
 
-Where the numbers come from, for the common cases:
-
-```python
-# Ollama, native API (/api/chat or /api/generate), from the final response
-step.metrics = {
-    "input_tokens": r["prompt_eval_count"],
-    "output_tokens": r["eval_count"],
-    "tokens_per_sec": round(r["eval_count"] / (r["eval_duration"] / 1e9), 1),
-}
-
-# OpenAI-style API (including Ollama's /v1 endpoint)
-step.metrics = {
-    "input_tokens": r.usage.prompt_tokens,
-    "output_tokens": r.usage.completion_tokens,
-}
-
-# Anthropic API
-step.metrics = {
-    "input_tokens": r.usage.input_tokens,
-    "output_tokens": r.usage.output_tokens,
-}
-```
-
 Any other name works too and is charted under its own name. Include the
 unit in the name (`queue_wait_ms`, `memory_mb`).
 
 ## Step 5 (optional): logs and readings
 
 ```python
-run.log("warn", "No due date found on invoice 14")   # level: debug, info, warn, error
-run.metric(queue_depth=9, memory_mb=412)             # a reading at this moment
+runboard.log("warn", "No due date found on invoice 14")   # level: debug, info, warn, error
+runboard.metric(queue_depth=9, memory_mb=412)             # a reading at this moment
 ```
 
-Logs appear in the Log tab. `run.metric` is for numbers that change during
-a run and don't belong to one step; they are plotted over time in Charts.
+Logs appear in the Log tab. `runboard.metric` is for numbers that change
+during a run and don't belong to one step; they are plotted over time in
+Charts.
 
-## Step 6 (optional): report evals
+## Step 6 (optional): say how the run came out
+
+A run's status only says whether the program ran. If your program has its
+own result states, report them, so a run that worked but needs a person
+doesn't look the same as one that is done:
+
+```python
+with Run("my-agent", title=task[:80]):
+    result = handle(task)
+    runboard.set_outcome("NEEDS_REVIEW", "warn")    # or ("COMPLETED", "good"), ("REJECTED", "bad")
+```
+
+- The first argument is your label. Keep to a small fixed set; Runboard
+  counts and charts runs by label in the Trends tab.
+- The second is `"good"`, `"warn"` or `"bad"`. Warn and bad runs get an
+  amber or red dot in the run list and count as "needing attention".
+- A run that raises is an error whatever outcome was set.
+
+## Step 7 (optional): report evals
 
 If the program has a test set (questions with expected answers), report it
 as an eval run and Runboard's Evals tab will show pass rate and compare it
@@ -172,9 +218,16 @@ with Run("my-agent", run_type="eval", title="Refund policy suite",
             score=similarity(got, case.expected),     # optional, 0 to 1
             input=case.question, expected=case.expected, output=got,
             tags=[case.topic],                        # optional
+            failures=wrong_fields(got, case.expected),  # optional: what was wrong, as short names
             duration_ms=round((time.perf_counter() - started) * 1000),
         )
 ```
+
+`failures` is what lets Runboard say what an eval mostly fails on. Give
+names that repeat across cases: the field that was wrong (`"payment_terms"`),
+the check that failed (`"cites a recall"`). Not a sentence about one case;
+that belongs in `output`. The Evals tab groups failed cases by these names
+and by tag, and clicking a group shows its cases.
 
 Three things make comparisons work:
 
@@ -205,6 +258,8 @@ If nothing appears:
 
 The emitter never raises. If it cannot write to the folder, it does
 nothing, so a missing run usually means a folder or permissions problem.
+A run with no steps usually means the steps ran on another thread (see
+"Threads" in step 3) or outside the `with Run(...)` block.
 
 ## Rules
 
@@ -242,7 +297,10 @@ try {
 ```
 
 - There is no `with`, so call `run.end(...)` yourself, as shown.
+- There is no "current run": pass `run` to the functions that report.
+- Name the model with the `model` option: `run.step("plan", "llm", { input, model }, fn)`.
 - `run.step` takes the work as a function and returns what it returns.
+- Outcome: `run.setOutcome("NEEDS_REVIEW", "warn")` before `run.end(...)`.
 - Evals: `new Run("my-agent", { runType: "eval", attrs: { dataset: "refunds-v2" } })`
   and `run.evalCase("refund-01", { passed, score, input, expected, output, tags, metrics })`.
 
@@ -265,8 +323,9 @@ complete line at a time. SPEC.md has every field and a checklist, and
 
 - [ ] Emitter file copied into the project
 - [ ] One `Run` per execution, with a fixed solution name
-- [ ] Each model call and tool call wrapped in a step with the right type
-- [ ] Token counts on model steps
+- [ ] Each model call and tool call marked as a step with the right type
+- [ ] Token counts and the model name on model steps
 - [ ] Nothing secret in inputs, outputs, attributes or logs
+- [ ] An outcome and level set, if the program has its own result states
 - [ ] A run shows up in Runboard and ends as `ok`
 - [ ] (Evals) fixed `dataset` name and fixed case ids
