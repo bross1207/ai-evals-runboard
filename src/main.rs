@@ -5,6 +5,8 @@ mod app;
 mod diff;
 mod event;
 mod host;
+mod lab;
+mod lab_view;
 mod store;
 mod trends;
 mod watcher;

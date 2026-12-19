@@ -92,6 +92,8 @@ pub struct Run {
     pub logs: Vec<LogLine>,
     pub cases: Vec<Case>,
     pub totals: Totals,
+    /// Shared texts from `prompt` events, by id.
+    prompts: HashMap<String, String>,
     /// No `run.end`, and the program that was writing it is gone. Set by
     /// `Store::find_abandoned`, cleared if the run writes again.
     pub abandoned: bool,
@@ -164,6 +166,7 @@ impl Run {
             logs: Vec::new(),
             cases: Vec::new(),
             totals: Totals::default(),
+            prompts: HashMap::new(),
             abandoned: false,
         }
     }
@@ -192,7 +195,17 @@ impl Run {
                 self.open_steps.retain(|open| open.span != span);
                 self.open_steps.push(OpenStep { span, name, step_type, start_s: at_s });
             }
-            Body::Step(step) => {
+            Body::Prompt { id, text } => {
+                self.prompts.insert(id, text);
+            }
+            Body::Step(mut step) => {
+                // Fill in shared prompts the request refers to.
+                for message in step.request.iter_mut().flat_map(|request| request.messages.iter_mut()) {
+                    if let Some(text) = message.prompt.as_ref().and_then(|id| self.prompts.get(id)) {
+                        message.content = text.clone();
+                        message.prompt = None;
+                    }
+                }
                 if let Some(span) = &step.span {
                     self.open_steps.retain(|open| &open.span != span);
                 }
@@ -693,6 +706,34 @@ mod tests {
         // Without knowing this machine's name, only the quiet rule applies.
         let mut store2 = self::store(&lines);
         assert!(!store2.find_abandoned(at(2), None, alive));
+    }
+
+    #[test]
+    fn recorded_requests_get_their_shared_prompts() {
+        let lines = [
+            r#"{"v":1,"ts":"2026-12-16T21:00:00Z","run":"r","kind":"prompt","id":"p1","text":"You extract invoices."}"#,
+            r#"{"v":1,"ts":"2026-12-16T21:00:01Z","run":"r","kind":"step","name":"a","step_type":"llm","duration_ms":5,"status":"ok","request":{"model":"qwen","messages":[{"role":"system","prompt":"p1"},{"role":"user","content":"page 1"}],"params":{"temperature":0,"max_tokens":64}}}"#,
+            r#"{"v":1,"ts":"2026-12-16T21:00:02Z","run":"r","kind":"step","name":"b","step_type":"llm","duration_ms":5,"status":"ok","request":{"messages":[{"role":"system","prompt":"missing"},{"role":"user","content":"x"}],"images_omitted":2}}"#,
+            r#"{"v":1,"ts":"2026-12-16T21:00:03Z","run":"r","kind":"step","name":"c","step_type":"llm","duration_ms":5,"status":"ok","request":{"messages":"nonsense"}}"#,
+            r#"{"v":1,"ts":"2026-12-16T21:00:04Z","run":"r","kind":"step","name":"d","step_type":"llm","duration_ms":5,"status":"ok","request":{"messages":[{"role":"user","content":"cut"}],"truncated":true}}"#,
+        ];
+        let store = store(&lines);
+        assert_eq!((store.bad_lines, store.unknown_events), (0, 0));
+        let steps = &store.runs["r"].steps;
+
+        let a = steps[0].event.request.as_ref().unwrap();
+        assert_eq!(a.model.as_deref(), Some("qwen"));
+        assert_eq!((a.messages[0].role.as_str(), a.messages[0].content.as_str()), ("system", "You extract invoices."));
+        assert_eq!(a.messages[1].content, "page 1");
+        assert_eq!(a.params["max_tokens"], 64);
+        assert!(a.is_complete());
+
+        // A prompt that was never written, and images left out: not replayable as sent.
+        let b = steps[1].event.request.as_ref().unwrap();
+        assert_eq!((b.messages[0].content.as_str(), b.messages[0].prompt.as_deref()), ("", Some("missing")));
+        assert!(!b.is_complete());
+        assert!(steps[2].event.request.is_none());
+        assert!(!steps[3].event.request.as_ref().unwrap().is_complete());
     }
 
     #[test]

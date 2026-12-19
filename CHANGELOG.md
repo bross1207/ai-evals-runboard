@@ -1,5 +1,91 @@
 # Changelog
 
+## 2026-12-19, fourth update: building on Windows
+
+### Added
+
+- `scripts/build-windows.ps1`: builds Runboard on Windows and, with
+  `-Install`, copies it to `%LOCALAPPDATA%\Programs\Runboard` and adds a
+  Start Menu shortcut for the current user.
+- `assets/icon.ico`, the icon for that shortcut.
+- README: what you need to build on a Mac, and a "Build it on Windows"
+  section.
+
+### Not verified
+
+- Nothing here has been run on Windows: not the script, and not a Windows
+  build of the app. The code already avoided Unix-only calls outside
+  `src/host.rs`, which has a Windows fallback, but that is by reading, not
+  by compiling.
+- The `.exe` has no embedded icon; the shortcut and the window have one.
+
+## 2026-12-19, third update: the Lab
+
+Run a recorded model call again with a changed prompt or model, and see
+what changes. The event format gains optional additions and stays at
+version 1.
+
+### Added
+
+**Lab tab**
+
+- "Open in Lab" on any model step (Live → Steps → click the step) loads
+  its system prompt, messages, model and settings into an editor.
+- Run sends the request to Ollama and streams the reply. Stop ends it.
+  The result line gives the total time, time to first token, tokens per
+  second as the server measured it, token counts and any model load time,
+  and warns when the reply was cut off at the token limit.
+- "Compare with original" shows the new reply against the recorded output:
+  field by field for JSON, otherwise line by line.
+- Every attempt is saved as a run under the solution `prompt-lab`, with the
+  full request, the reply and the numbers. Attempts at the same step share
+  a title, so Live → Compare pairs each attempt with the previous one.
+- Model list from the server (`/api/tags`), local models first. Cloud
+  models are marked and selecting one shows a warning, because the request
+  then leaves the computer and may be charged.
+- The server address comes from `OLLAMA_HOST` (default
+  `http://localhost:11434`) and can be edited in the tab.
+- A request can also be written from scratch.
+
+**Event format (SPEC.md, schema/event.schema.json)**
+
+- `step`: `request`, the whole request of a model call: its messages, model
+  and settings, plus `images_omitted` and `truncated` when the record is
+  not complete.
+- New event kind `prompt`: a long text shared by many requests in a run,
+  typically the system prompt, written once and referred to by id.
+
+**Emitters**
+
+- Python: `step.record_request(messages, model=None, **params)`. System
+  prompts of 400 characters or more are written once per run. Images are
+  replaced by a note. Up to 200,000 characters are kept, so the request can
+  be replayed whole.
+- Node: a step can set `step.request`; it is written as given.
+
+### Limits
+
+- Ollama only. The call to the model is one function (`lab::send`), so
+  adding Claude, OpenAI or Copilot is a matter of adding a provider there;
+  the tab itself would not change.
+- Text only. Images in the original call are not recorded or replayed.
+- One step at a time. Tool calls are not replayed: a step that asked for
+  tools is loaded as its text messages only.
+- A step that did not record its request is loaded from its input alone,
+  with a note to add the system prompt by hand.
+
+### Testing
+
+- `cargo test`: 47 tests pass, on Linux. They include sending a request to
+  a stand-in server, streaming, stopping, server errors, a dropped
+  connection, and reading back a saved attempt.
+- The tab was driven end to end with simulated clicks against a mock of
+  Ollama's API: open a step, run, stop, run to completion, compare.
+- Not yet run against a real Ollama, and not on macOS. The streamed line
+  formats in the tests are ones captured from Ollama 0.40.23. One thing to
+  watch on first use: "Skip thinking" sends `think: false`, which I have not
+  confirmed every model accepts; untick it if the server rejects a request.
+
 ## 2026-12-19, second update: comparing runs and grouping failures
 
 Two views for finding out why something went wrong. Both use optional
