@@ -67,11 +67,20 @@ The first event of a run. Exactly one per run.
 | `run_type` | string | yes | `"agent"` for live runs, `"eval"` for eval runs. |
 | `solution` | string | yes | Name of the program or project emitting, e.g. `"invoice-agent"`. Viewers group and filter by it. |
 | `title` | string | no | Human-readable label for this run, e.g. the task or the eval suite name. |
-| `attrs` | object | no | Recommended keys: `model`, `dataset` (eval runs), `git_sha`, `host`. |
+| `attrs` | object | no | Recommended keys: `model`, `dataset` (eval runs), and the environment keys below. |
 
 ```json
 {"v":1,"ts":"2026-12-16T21:54:03.120Z","run":"20261216-215403-k3f9","kind":"run.start","run_type":"agent","solution":"invoice-agent","title":"Process March invoices","attrs":{"model":"qwen3-coder"}}
 ```
+
+Environment keys. The bundled emitters add these themselves:
+
+| Key | Meaning |
+|---|---|
+| `host` | Name of the machine the program ran on. |
+| `pid` | Process id of the program. With `host`, lets a viewer on the same machine tell that the program has died (section 6). |
+| `git_sha` | Short commit the code was at, with `+changes` appended if tracked files were modified. |
+| `emitter` | Which emitter wrote the file, e.g. `"python/2"`. |
 
 ### 3.2 `run.end`
 
@@ -82,11 +91,29 @@ running.
 |---|---|---|---|
 | `status` | string | yes | `"ok"`, `"error"` or `"cancelled"`. |
 | `error` | string | no | Short message when `status` is `"error"`. |
+| `outcome` | string | no | How the run came out, in the solution's own words: `"COMPLETED"`, `"QUARANTINED"`, `"sent to review"`. One short line, at most 40 characters. |
+| `outcome_level` | string | no | `"good"`, `"warn"` or `"bad"`: how that outcome should be read. |
 | `metrics` | object | no | Run totals, if the emitter wants to state them. |
 
 ```json
 {"v":1,"ts":"2026-12-16T21:55:10.002Z","run":"20261216-215403-k3f9","kind":"run.end","status":"ok"}
 ```
+
+`status` says whether the program ran; `outcome` says what it concluded. A
+pipeline that correctly quarantines a suspicious document ran fine
+(`"status":"ok"`) but the result still needs a person
+(`"outcome":"QUARANTINED","outcome_level":"warn"`):
+
+```json
+{"v":1,"ts":"2026-12-16T21:55:10.002Z","run":"20261216-215403-k3f9","kind":"run.end","status":"ok","outcome":"QUARANTINED","outcome_level":"warn"}
+```
+
+- Use a small fixed set of outcome labels per solution. Viewers count and
+  chart runs by label, so `"NEEDS_REVIEW"` is useful and
+  `"3 errors in invoice 1042"` is not; details belong in `log` events.
+- Viewers flag `warn` and `bad` runs for attention. Without
+  `outcome_level`, the outcome is only a label and the level follows
+  `status`. A run with `"status":"error"` is always treated as bad.
 
 ### 3.3 `step`
 
@@ -102,9 +129,10 @@ when the work completes.
 | `error` | string | no | Short message when `status` is `"error"`. |
 | `span` | string | no | Id of this step, unique within the run. Needed only if it has a matching `step.start` or child steps. |
 | `parent` | string | no | `span` of the step this one ran inside. |
+| `model` | string | no | The model that did the work, for `llm` steps. Needed when a run uses more than one model; otherwise viewers fall back to `attrs.model` of the run. |
 | `input` | string | no | What went in (prompt, tool arguments). See section 5. |
 | `output` | string | no | What came out (completion, tool result). See section 5. |
-| `metrics` | object | no | For `llm` steps, use `input_tokens`, `output_tokens` and `cost_usd` when known. |
+| `metrics` | object | no | For `llm` steps, use `input_tokens`, `output_tokens` and `cost_usd` when known, and `ttft_ms` and `tokens_per_sec` when measured. |
 
 ```json
 {"v":1,"ts":"2026-12-16T21:54:05.870Z","run":"20261216-215403-k3f9","kind":"step","name":"plan","step_type":"llm","duration_ms":2710,"status":"ok","input":"You are an invoice agent...","output":"1. List the files...","metrics":{"input_tokens":812,"output_tokens":164,"cost_usd":0.0031}}
@@ -189,7 +217,7 @@ Any metric name is allowed. Viewers give these names special treatment
 | `cost_usd` | US dollars | Cost of the call or case. |
 | `duration_ms` | milliseconds | Elapsed time (in `eval.case`; `step` has its own field). |
 | `ttft_ms` | milliseconds | Time to first token. |
-| `tokens_per_sec` | tokens/second | Generation speed. |
+| `tokens_per_sec` | tokens/second | Generation speed: output tokens over the time spent generating, not counting the wait for the first token. |
 
 Metric names SHOULD be `snake_case` and include the unit when it is not
 obvious (`queue_wait_ms`, `memory_mb`).
@@ -220,6 +248,11 @@ A reader (Runboard or anything else) MUST:
   writer may be mid-write. Read it once the newline arrives.
 - Accept a run whose file has no `run.start` (show it with defaults) or no
   `run.end` (show it as running).
+- A run with no `run.end` whose program is gone SHOULD be shown as
+  abandoned, not running. A viewer on the machine named in `attrs.host`
+  can check whether process `attrs.pid` still exists. Otherwise, treat the
+  run as abandoned after a long silence (Runboard uses 60 minutes; one slow
+  model call can be silent for several).
 
 ## 7. Versioning
 
@@ -277,5 +310,8 @@ run.emit("run.end", status="ok")
 4. Emit `metric` events for anything worth charting over time.
 5. For evals, emit one `eval.case` per test case with a stable `case` id,
    and set `attrs.dataset` and `attrs.model` on the run.
-6. Emit `run.end` in a `finally` block so failures are recorded too.
+6. Emit `run.end` in a `finally` block so failures are recorded too, and
+   when the process exits with a run still open. If the
+   solution has its own result states, put them in `outcome` with an
+   `outcome_level`.
 7. Validate a sample file against `schema/event.schema.json`.

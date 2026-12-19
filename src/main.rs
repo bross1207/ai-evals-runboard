@@ -3,7 +3,9 @@
 
 mod app;
 mod event;
+mod host;
 mod store;
+mod trends;
 mod watcher;
 
 use std::path::PathBuf;

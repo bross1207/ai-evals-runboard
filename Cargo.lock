@@ -2928,6 +2928,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "egui_plot",
+ "libc",
  "rfd",
  "serde",
  "serde_json",

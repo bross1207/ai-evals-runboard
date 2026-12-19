@@ -28,6 +28,9 @@ pub enum Body {
     RunEnd {
         status: String,
         error: Option<String>,
+        /// The solution's own word for how the run came out, e.g. "QUARANTINED".
+        outcome: Option<String>,
+        outcome_level: Option<Level>,
     },
     Step(StepEvent),
     StepStart {
@@ -94,6 +97,8 @@ pub struct StepEvent {
     pub ok: bool,
     pub error: Option<String>,
     pub span: Option<String>,
+    /// The model that did this step, when the step says so.
+    pub model: Option<String>,
     pub input: Option<String>,
     pub output: Option<String>,
     pub metrics: BTreeMap<String, f64>,
@@ -115,6 +120,28 @@ pub struct CaseEvent {
 
 /// The JSON shape of a line. Every kind-specific field is optional here;
 /// `parse_line` decides what each kind needs.
+/// Longest outcome label kept (SPEC.md §3.2).
+pub const MAX_OUTCOME_CHARS: usize = 40;
+
+/// How good or bad an outcome is, as the solution sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    Good,
+    Warn,
+    Bad,
+}
+
+impl Level {
+    pub fn parse(text: Option<&str>) -> Option<Level> {
+        match text? {
+            "good" => Some(Level::Good),
+            "warn" => Some(Level::Warn),
+            "bad" => Some(Level::Bad),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Raw {
     v: Option<u64>,
@@ -130,10 +157,13 @@ struct Raw {
     title: Option<String>,
     status: Option<String>,
     error: Option<String>,
+    outcome: Option<String>,
+    outcome_level: Option<String>,
     name: Option<String>,
     step_type: Option<String>,
     duration_ms: Option<f64>,
     span: Option<String>,
+    model: Option<String>,
     input: Option<Value>,
     output: Option<Value>,
     expected: Option<Value>,
@@ -184,6 +214,13 @@ pub fn parse_line(line: &str) -> Result<Event, String> {
         "run.end" => Body::RunEnd {
             status: raw.status.unwrap_or_else(|| "ok".into()),
             error: raw.error,
+            // Shown in lists and legends, so keep it to one short line.
+            outcome: raw
+                .outcome
+                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|text| !text.is_empty())
+                .map(|text| text.chars().take(MAX_OUTCOME_CHARS).collect()),
+            outcome_level: Level::parse(raw.outcome_level.as_deref()),
         },
         "step" => Body::Step(StepEvent {
             name: raw.name.unwrap_or_else(|| "(unnamed)".into()),
@@ -192,6 +229,7 @@ pub fn parse_line(line: &str) -> Result<Event, String> {
             ok: raw.status.as_deref() != Some("error"),
             error: raw.error,
             span: raw.span,
+            model: raw.model.filter(|model| !model.trim().is_empty()),
             input: raw.input.as_ref().map(as_text),
             output: raw.output.as_ref().map(as_text),
             metrics,
@@ -275,8 +313,36 @@ mod tests {
 
         assert_eq!(
             body(r#"{"v":1,"ts":"2026-12-16T21:55:10.002Z","run":"r","kind":"run.end","status":"ok"}"#),
-            Body::RunEnd { status: "ok".into(), error: None }
+            Body::RunEnd { status: "ok".into(), error: None, outcome: None, outcome_level: None }
         );
+        assert_eq!(
+            body(r#"{"v":1,"ts":"2026-12-16T21:55:10.002Z","run":"r","kind":"run.end","status":"ok","outcome":"NEEDS_REVIEW","outcome_level":"warn"}"#),
+            Body::RunEnd {
+                status: "ok".into(),
+                error: None,
+                outcome: Some("NEEDS_REVIEW".into()),
+                outcome_level: Some(Level::Warn),
+            }
+        );
+        // Untidy outcomes are cleaned up; an unknown level is ignored.
+        match body(r#"{"ts":"2026-12-16T21:55:10Z","run":"r","kind":"run.end","outcome":"  sent\n to   review ","outcome_level":"purple"}"#) {
+            Body::RunEnd { outcome, outcome_level, .. } => {
+                assert_eq!(outcome.as_deref(), Some("sent to review"));
+                assert_eq!(outcome_level, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        match body(&format!(
+            r#"{{"ts":"2026-12-16T21:55:10Z","run":"r","kind":"run.end","outcome":"{}"}}"#,
+            "x".repeat(200)
+        )) {
+            Body::RunEnd { outcome, .. } => assert_eq!(outcome.unwrap().len(), MAX_OUTCOME_CHARS),
+            other => panic!("{other:?}"),
+        }
+        match body(r#"{"ts":"2026-12-16T21:55:10Z","run":"r","kind":"run.end","outcome":"   "}"#) {
+            Body::RunEnd { outcome, .. } => assert_eq!(outcome, None),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(
             body(r#"{"v":1,"ts":"2026-12-16T21:54:03.160Z","run":"r","kind":"step.start","span":"s1","name":"plan","step_type":"llm"}"#),
             Body::StepStart { span: "s1".into(), name: "plan".into(), step_type: StepType::Llm }

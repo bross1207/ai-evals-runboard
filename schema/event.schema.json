@@ -31,7 +31,9 @@
         "required": ["status"],
         "properties": {
           "status": { "enum": ["ok", "error", "cancelled"] },
-          "error": { "type": "string" }
+          "error": { "type": "string" },
+          "outcome": { "type": "string", "minLength": 1, "maxLength": 40 },
+          "outcome_level": { "enum": ["good", "warn", "bad"] }
         }
       }
     },
@@ -46,7 +48,8 @@
           "status": { "enum": ["ok", "error"] },
           "error": { "type": "string" },
           "span": { "type": "string" },
-          "parent": { "type": "string" }
+          "parent": { "type": "string" },
+          "model": { "type": "string", "minLength": 1 }
         }
       }
     },

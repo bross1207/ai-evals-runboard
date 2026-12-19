@@ -5,7 +5,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 
-use crate::event::{Body, CaseEvent, Event, RunType, StepEvent, StepType};
+use crate::event::{Body, CaseEvent, Event, Level, RunType, StepEvent, StepType};
+
+/// An unfinished run with no known process is taken as abandoned after
+/// this long without a new event.
+pub const QUIET_LIMIT_MINUTES: i64 = 60;
 
 /// A score change smaller than this is treated as "unchanged".
 pub const SCORE_NOISE: f64 = 0.05;
@@ -26,6 +30,39 @@ impl Store {
             .entry(event.run.clone())
             .or_insert_with(|| Run::new(&event.run, event.ts))
             .apply(event);
+    }
+
+    /// Marks runs that have no `run.end` and will never get one. Returns
+    /// whether anything changed.
+    ///
+    /// A run that recorded its host and process id (current emitters do) is
+    /// abandoned as soon as that process is gone, when it ran on this
+    /// machine. `is_alive` answers that. Any other unfinished run is
+    /// abandoned once it has been silent for `QUIET_LIMIT_MINUTES`; a long
+    /// model call can be silent for a while, so the limit is generous.
+    pub fn find_abandoned(
+        &mut self,
+        now: DateTime<Utc>,
+        this_host: Option<&str>,
+        is_alive: impl Fn(u32) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        for run in self.runs.values_mut() {
+            if run.ended.is_some() || run.abandoned {
+                continue;
+            }
+            let quiet_too_long = (now - run.last_event).num_minutes() >= QUIET_LIMIT_MINUTES;
+            let gone = match run.writer() {
+                Some((host, pid)) if Some(host) == this_host => !is_alive(pid),
+                _ => quiet_too_long,
+            };
+            if gone {
+                run.abandoned = true;
+                run.open_steps.clear();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Run ids, newest first.
@@ -55,6 +92,9 @@ pub struct Run {
     pub logs: Vec<LogLine>,
     pub cases: Vec<Case>,
     pub totals: Totals,
+    /// No `run.end`, and the program that was writing it is gone. Set by
+    /// `Store::find_abandoned`, cleared if the run writes again.
+    pub abandoned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +102,8 @@ pub struct RunEnd {
     pub at_s: f64,
     pub status: String,
     pub error: Option<String>,
+    pub outcome: Option<String>,
+    pub outcome_level: Option<Level>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +164,7 @@ impl Run {
             logs: Vec::new(),
             cases: Vec::new(),
             totals: Totals::default(),
+            abandoned: false,
         }
     }
 
@@ -130,6 +173,7 @@ impl Run {
     }
 
     fn apply(&mut self, event: Event) {
+        self.abandoned = false; // it is evidently still writing
         self.last_event = self.last_event.max(event.ts);
         let at_s = self.seconds(event.ts);
 
@@ -140,8 +184,8 @@ impl Run {
                 self.title = title;
                 self.attrs = attrs;
             }
-            Body::RunEnd { status, error } => {
-                self.ended = Some(RunEnd { at_s, status, error });
+            Body::RunEnd { status, error, outcome, outcome_level } => {
+                self.ended = Some(RunEnd { at_s, status, error, outcome, outcome_level });
                 self.open_steps.clear();
             }
             Body::StepStart { span, name, step_type } => {
@@ -194,6 +238,7 @@ impl Run {
 
     pub fn status(&self) -> Status {
         match &self.ended {
+            None if self.abandoned => Status::Abandoned,
             None => Status::Running,
             Some(end) if end.status == "ok" => Status::Ok,
             Some(end) if end.status == "cancelled" => Status::Cancelled,
@@ -201,12 +246,48 @@ impl Run {
         }
     }
 
+    /// How the run came out, in the solution's own words when it gave an
+    /// outcome ("QUARANTINED"), otherwise its status ("ok", "running").
+    pub fn result_label(&self) -> &str {
+        self.ended
+            .as_ref()
+            .and_then(|end| end.outcome.as_deref())
+            .unwrap_or_else(|| self.status().label())
+    }
+
+    /// How good that result is. None while the run is still going. A run
+    /// that ended in an error is bad whatever outcome level it claimed.
+    pub fn result_level(&self) -> Option<Level> {
+        if self.status() == Status::Abandoned {
+            return Some(Level::Warn);
+        }
+        let end = self.ended.as_ref()?;
+        let from_status = match self.status() {
+            Status::Error => Level::Bad,
+            Status::Cancelled => Level::Warn,
+            _ => Level::Good,
+        };
+        Some(end.outcome_level.unwrap_or(from_status).max(from_status))
+    }
+
+    /// Finished with a result someone should look at.
+    pub fn needs_attention(&self) -> bool {
+        matches!(self.result_level(), Some(Level::Warn | Level::Bad))
+    }
+
     /// Length of the run in seconds: to its end, or to `now` while running.
     pub fn elapsed_s(&self, now: DateTime<Utc>) -> f64 {
         match &self.ended {
             Some(end) => end.at_s,
+            // The clock stopped when the program did.
+            None if self.abandoned => self.seconds(self.last_event),
             None => self.seconds(now.max(self.last_event)),
         }
+    }
+
+    /// The process that wrote this run, if its emitter recorded one.
+    fn writer(&self) -> Option<(&str, u32)> {
+        Some((self.attrs.get("host")?.as_str(), self.attrs.get("pid")?.parse().ok()?))
     }
 
     pub fn eval_summary(&self) -> EvalSummary {
@@ -243,6 +324,8 @@ pub enum Status {
     Ok,
     Error,
     Cancelled,
+    /// Never ended, and nothing is writing it any more.
+    Abandoned,
 }
 
 impl Status {
@@ -252,6 +335,7 @@ impl Status {
             Status::Ok => "ok",
             Status::Error => "error",
             Status::Cancelled => "cancelled",
+            Status::Abandoned => "abandoned",
         }
     }
 }
@@ -375,6 +459,97 @@ mod tests {
         r#"{"v":1,"ts":"2026-12-16T21:00:04.200Z","run":"a1","kind":"log","level":"error","message":"gave up"}"#,
         r#"{"v":1,"ts":"2026-12-16T21:00:04.300Z","run":"a1","kind":"step.start","span":"s3","name":"answer","step_type":"llm"}"#,
     ];
+
+    #[test]
+    fn result_comes_from_the_outcome_when_there_is_one() {
+        let end = |extra: &str| {
+            let line = format!(
+                r#"{{"v":1,"ts":"2026-12-16T21:00:05.000Z","run":"a1","kind":"run.end"{extra}}}"#
+            );
+            let mut lines = AGENT.to_vec();
+            lines.push(&line);
+            let store = store(&lines);
+            let run = &store.runs["a1"];
+            (run.result_label().to_string(), run.result_level(), run.needs_attention())
+        };
+        // Still running: no level yet.
+        let running = store(AGENT);
+        assert_eq!(running.runs["a1"].result_label(), "running");
+        assert_eq!(running.runs["a1"].result_level(), None);
+        assert!(!running.runs["a1"].needs_attention());
+
+        // No outcome: the status speaks.
+        assert_eq!(end(r#","status":"ok""#), ("ok".into(), Some(Level::Good), false));
+        assert_eq!(end(r#","status":"error""#), ("error".into(), Some(Level::Bad), true));
+        assert_eq!(end(r#","status":"cancelled""#), ("cancelled".into(), Some(Level::Warn), true));
+
+        // An outcome names the result and can flag an "ok" run for attention.
+        assert_eq!(
+            end(r#","status":"ok","outcome":"QUARANTINED","outcome_level":"warn""#),
+            ("QUARANTINED".into(), Some(Level::Warn), true)
+        );
+        assert_eq!(
+            end(r#","status":"ok","outcome":"COMPLETED","outcome_level":"good""#),
+            ("COMPLETED".into(), Some(Level::Good), false)
+        );
+        // Without a level an outcome is only a label.
+        assert_eq!(end(r#","status":"ok","outcome":"sent""#), ("sent".into(), Some(Level::Good), false));
+        // An error is never upgraded by a rosy outcome level.
+        assert_eq!(
+            end(r#","status":"error","outcome":"FAILED","outcome_level":"good""#),
+            ("FAILED".into(), Some(Level::Bad), true)
+        );
+    }
+
+    #[test]
+    fn unfinished_runs_are_abandoned_when_their_program_is_gone() {
+        let start = |id: &str, attrs: &str| {
+            format!(r#"{{"v":1,"ts":"2026-12-16T21:00:00Z","run":"{id}","kind":"run.start","run_type":"agent","solution":"demo","attrs":{{{attrs}}}}}"#)
+        };
+        let open = |id: &str| {
+            format!(r#"{{"v":1,"ts":"2026-12-16T21:00:01Z","run":"{id}","kind":"step.start","span":"s1","name":"call","step_type":"llm"}}"#)
+        };
+        let lines = [
+            start("here-dead", r#""host":"mac","pid":101"#), open("here-dead"),
+            start("here-alive", r#""host":"mac","pid":202"#),
+            start("elsewhere", r#""host":"server","pid":101"#),
+            start("no-pid", ""),
+            start("finished", r#""host":"mac","pid":101"#),
+            r#"{"v":1,"ts":"2026-12-16T21:00:05Z","run":"finished","kind":"run.end","status":"ok"}"#.to_string(),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut store = store(&lines);
+        let at = |minutes: i64| DateTime::parse_from_rfc3339("2026-12-16T21:00:00Z").unwrap().to_utc() + chrono::Duration::minutes(minutes);
+        let alive = |pid: u32| pid == 202;
+        let status = |store: &Store, id: &str| store.runs[id].status();
+
+        // Two minutes in: only the run whose local process is gone.
+        assert!(store.find_abandoned(at(2), Some("mac"), alive));
+        assert_eq!(status(&store, "here-dead"), Status::Abandoned);
+        assert_eq!(status(&store, "here-alive"), Status::Running);
+        assert_eq!(status(&store, "elsewhere"), Status::Running); // can't see that machine's processes
+        assert_eq!(status(&store, "no-pid"), Status::Running);
+        assert_eq!(status(&store, "finished"), Status::Ok);
+        let dead = &store.runs["here-dead"];
+        assert!(dead.open_steps.is_empty());
+        assert_eq!((dead.result_label(), dead.result_level(), dead.needs_attention()), ("abandoned", Some(Level::Warn), true));
+        assert_eq!(dead.elapsed_s(at(500)), 1.0); // the clock stopped with it
+        assert!(!store.find_abandoned(at(3), Some("mac"), alive)); // nothing new
+
+        // After the quiet limit: the ones nobody can check.
+        assert!(store.find_abandoned(at(QUIET_LIMIT_MINUTES), Some("mac"), alive));
+        assert_eq!(status(&store, "elsewhere"), Status::Abandoned);
+        assert_eq!(status(&store, "no-pid"), Status::Abandoned);
+        assert_eq!(status(&store, "here-alive"), Status::Running); // however long it is quiet
+
+        // A run that writes again is not abandoned after all.
+        store.apply(parse_line(r#"{"v":1,"ts":"2026-12-16T23:00:00Z","run":"no-pid","kind":"log","level":"info","message":"still here"}"#).unwrap());
+        assert_eq!(status(&store, "no-pid"), Status::Running);
+
+        // Without knowing this machine's name, only the quiet rule applies.
+        let mut store2 = self::store(&lines);
+        assert!(!store2.find_abandoned(at(2), None, alive));
+    }
 
     #[test]
     fn builds_a_live_run_from_events() {

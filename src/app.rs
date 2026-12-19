@@ -9,16 +9,20 @@ use std::time::Duration;
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
-use egui_plot::{Line, Plot, PlotPoints, Points};
+use egui_plot::{Bar, BarChart, GridInput, GridMark, Line, Plot, PlotPoints, Points};
 
-use crate::event::{RunType, StepType};
+use crate::event::{Level, RunType, StepType};
+use crate::host;
 use crate::store::{self, CaseRow, Change, Run, Status, Store};
+use crate::trends::{self, Range, Trends};
 use crate::watcher::{Update, Watcher};
 
 const GOOD: Color32 = Color32::from_rgb(110, 200, 120);
 const BAD: Color32 = Color32::from_rgb(235, 90, 80);
 const WARN: Color32 = Color32::from_rgb(240, 180, 60);
 const RUNNING: Color32 = Color32::from_rgb(90, 170, 250);
+
+const LIVENESS_CHECK_EVERY: Duration = Duration::from_secs(2);
 
 fn step_color(step_type: StepType) -> Color32 {
     match step_type {
@@ -34,7 +38,17 @@ fn status_color(status: Status) -> Color32 {
         Status::Running => RUNNING,
         Status::Ok => GOOD,
         Status::Error => BAD,
-        Status::Cancelled => WARN,
+        Status::Cancelled | Status::Abandoned => WARN,
+    }
+}
+
+/// Dot and label color for how a run came out (None: still running).
+fn level_color(level: Option<Level>) -> Color32 {
+    match level {
+        None => RUNNING,
+        Some(Level::Good) => GOOD,
+        Some(Level::Warn) => WARN,
+        Some(Level::Bad) => BAD,
     }
 }
 
@@ -42,6 +56,13 @@ fn status_color(status: Status) -> Color32 {
 enum Tab {
     Live,
     Evals,
+    Trends,
+}
+
+struct TrendState {
+    /// None: every solution.
+    solution: Option<String>,
+    range: Range,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,9 +113,14 @@ pub struct RunboardApp {
     ctx: egui::Context,
 
     selected: Option<String>,
+    /// This machine's name, for telling whether a run's program is still alive.
+    hostname: Option<String>,
+    last_liveness_check: Option<std::time::Instant>,
     follow_latest: bool,
     run_filter: String,
+    attention_only: bool,
     tab: Tab,
+    trends: TrendState,
     live: LiveState,
     evals: EvalState,
 }
@@ -111,9 +137,13 @@ impl RunboardApp {
             folder_error: None,
             ctx,
             selected: None,
+            hostname: host::hostname(),
+            last_liveness_check: None,
             follow_latest: true,
             run_filter: String::new(),
+            attention_only: false,
             tab: Tab::Live,
+            trends: TrendState { solution: None, range: Range::Week },
             live: LiveState { section: LiveSection::Steps, selected_step: None },
             evals: EvalState {
                 baseline: None,
@@ -168,20 +198,24 @@ impl RunboardApp {
         if self.selected.is_none() || (self.follow_latest && new_run_arrived) {
             let newest = self.store.newest_first().first().map(|run| run.id.clone());
             if let Some(id) = newest {
-                self.select(id);
+                self.select(id, false);
             }
         }
     }
 
-    fn select(&mut self, id: String) {
+    /// `clicked`: the user picked this run, as opposed to it being selected
+    /// because it just arrived. Only a click leaves the Trends tab.
+    fn select(&mut self, id: String, clicked: bool) {
+        let Some(run) = self.store.runs.get(&id) else { return };
+        if clicked || self.tab != Tab::Trends {
+            self.tab = match run.run_type() {
+                RunType::Agent => Tab::Live,
+                RunType::Eval => Tab::Evals,
+            };
+        }
         if self.selected.as_ref() == Some(&id) {
             return;
         }
-        let Some(run) = self.store.runs.get(&id) else { return };
-        self.tab = match run.run_type() {
-            RunType::Agent => Tab::Live,
-            RunType::Eval => Tab::Evals,
-        };
         self.live.selected_step = None;
         self.evals.selected_case = None;
         self.evals.baseline = default_baseline(&self.store, run);
@@ -192,15 +226,14 @@ impl RunboardApp {
         ui.horizontal(|ui| {
             ui.heading("Runboard");
             ui.separator();
-            if ui.button("Open folder…").clicked() {
-                if let Some(folder) = rfd::FileDialog::new()
+            if ui.button("Open folder…").clicked()
+                && let Some(folder) = rfd::FileDialog::new()
                     .set_title("Folder of run files")
                     .set_directory(&self.folder)
                     .pick_folder()
                 {
                     self.open_folder(folder);
                 }
-            }
             ui.label(RichText::new(self.folder.display().to_string()).monospace().weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.store.bad_lines > 0 {
@@ -225,6 +258,8 @@ impl RunboardApp {
                 .desired_width(f32::INFINITY),
         );
         ui.checkbox(&mut self.follow_latest, "Jump to new runs");
+        ui.checkbox(&mut self.attention_only, "Only runs needing attention")
+            .on_hover_text("Runs that ended in an error, were cancelled, or reported a warn or bad outcome.");
         ui.separator();
 
         let needle = self.run_filter.trim().to_lowercase();
@@ -234,44 +269,109 @@ impl RunboardApp {
             if runs.is_empty() {
                 ui.label(RichText::new("No runs in this folder yet.").weak());
             }
+            let total = runs.len();
+            let mut shown = 0;
             for run in runs {
+                let result = run.result_label();
                 let haystack =
-                    format!("{} {} {}", run.display_title(), run.solution, run.id).to_lowercase();
+                    format!("{} {} {} {result}", run.display_title(), run.solution, run.id)
+                        .to_lowercase();
                 if !needle.is_empty() && !haystack.contains(&needle) {
                     continue;
                 }
-                let status = run.status();
+                if self.attention_only && !run.needs_attention() {
+                    continue;
+                }
+                shown += 1;
+                let color = level_color(run.result_level());
                 let selected = self.selected.as_deref() == Some(run.id.as_str());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("●").color(status_color(status)));
-                    if ui.selectable_label(selected, run.display_title()).clicked() {
-                        clicked = Some(run.id.clone());
-                    }
-                });
                 let kind = match run.run_type() {
                     RunType::Agent => "live",
                     RunType::Eval => "eval",
                 };
-                ui.label(
-                    RichText::new(format!(
-                        "      {} · {kind} · {} · {}",
-                        run.solution,
-                        status.label(),
-                        local_time(run.started)
-                    ))
-                    .small()
-                    .weak(),
-                );
-                ui.add_space(4.0);
+
+                // The whole entry (both lines, full width) is one click target.
+                let background = ui.painter().add(egui::Shape::Noop);
+                let entry = ui
+                    .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                        rows_take_the_pointer(ui);
+                        ui.set_width(ui.available_width());
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("●").color(color));
+                            let title = RichText::new(run.display_title());
+                            ui.add(egui::Label::new(if selected { title.strong() } else { title }).truncate());
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(RichText::new(format!("       {} · {kind} · ", run.solution)).small().weak());
+                            // The result stands out only when it needs a look.
+                            let text = RichText::new(result).small();
+                            ui.label(if run.needs_attention() { text.color(color) } else { text.weak() });
+                            ui.label(RichText::new(format!(" · {}", local_time(run.started))).small().weak());
+                        });
+                        ui.add_space(3.0);
+                    })
+                    .response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if selected || entry.hovered() {
+                    let visuals = ui.visuals();
+                    let fill = if selected {
+                        visuals.selection.bg_fill.gamma_multiply(if entry.hovered() { 0.75 } else { 0.55 })
+                    } else {
+                        visuals.widgets.hovered.weak_bg_fill
+                    };
+                    ui.painter().set(background, egui::Shape::rect_filled(entry.rect, 4.0, fill));
+                }
+                if entry.clicked() {
+                    clicked = Some(run.id.clone());
+                }
+                ui.add_space(2.0);
+            }
+            if shown == 0 && total > 0 {
+                ui.label(RichText::new("No runs match.").weak());
             }
         });
         if let Some(id) = clicked {
-            self.select(id);
+            self.select(id, true);
         }
     }
 
     fn run_view(&mut self, ui: &mut egui::Ui) {
-        let Some(run) = self.selected.as_ref().and_then(|id| self.store.runs.get(id)) else {
+        let run = self.selected.as_ref().and_then(|id| self.store.runs.get(id));
+
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Live, "Live");
+            ui.selectable_value(&mut self.tab, Tab::Evals, "Evals");
+            ui.selectable_value(&mut self.tab, Tab::Trends, "Trends");
+            ui.separator();
+            if self.tab == Tab::Trends {
+                ui.label(RichText::new("Across runs").strong());
+                return;
+            }
+            let Some(run) = run else { return };
+            ui.label(RichText::new(run.display_title()).strong());
+            let status = run.status();
+            ui.label(RichText::new(status.label()).color(status_color(status)));
+            if let Some(outcome) = run.ended.as_ref().and_then(|end| end.outcome.as_ref()) {
+                ui.label(RichText::new(outcome).color(level_color(run.result_level())).strong());
+            }
+            ui.label(RichText::new(&run.solution).weak());
+            for key in ["model", "dataset"] {
+                if let Some(value) = run.attrs.get(key) {
+                    ui.label(RichText::new(format!("{key}: {value}")).weak());
+                }
+            }
+        });
+
+        if self.tab == Tab::Trends {
+            ui.separator();
+            trends_view(ui, &self.store, &mut self.trends);
+            return;
+        }
+        let Some(run) = run else {
+            ui.separator();
             ui.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new(
@@ -283,21 +383,6 @@ impl RunboardApp {
             });
             return;
         };
-
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Live, "Live");
-            ui.selectable_value(&mut self.tab, Tab::Evals, "Evals");
-            ui.separator();
-            ui.label(RichText::new(run.display_title()).strong());
-            let status = run.status();
-            ui.label(RichText::new(status.label()).color(status_color(status)));
-            ui.label(RichText::new(&run.solution).weak());
-            for key in ["model", "dataset"] {
-                if let Some(value) = run.attrs.get(key) {
-                    ui.label(RichText::new(format!("{key}: {value}")).weak());
-                }
-            }
-        });
         if let Some(error) = run.ended.as_ref().and_then(|end| end.error.as_ref()) {
             ui.label(RichText::new(error).color(BAD));
         }
@@ -306,6 +391,7 @@ impl RunboardApp {
         match self.tab {
             Tab::Live => live_view(ui, run, &mut self.live),
             Tab::Evals => eval_view(ui, run, &self.store, &mut self.evals),
+            Tab::Trends => {}
         }
     }
 }
@@ -313,6 +399,19 @@ impl RunboardApp {
 impl eframe::App for RunboardApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.receive();
+
+        // Every couple of seconds, look for runs whose program has died
+        // without ending them, so they don't sit at "running" forever.
+        let due = self
+            .last_liveness_check
+            .is_none_or(|last| last.elapsed() >= LIVENESS_CHECK_EVERY);
+        if due {
+            self.last_liveness_check = Some(std::time::Instant::now());
+            self.store.find_abandoned(Utc::now(), self.hostname.as_deref(), host::is_alive);
+        }
+        if self.store.runs.values().any(|run| run.status() == Status::Running) {
+            self.ctx.request_repaint_after(LIVENESS_CHECK_EVERY);
+        }
 
         // Keep the elapsed-time readout and timeline moving for live runs.
         let watching_live_run = self
@@ -368,6 +467,382 @@ fn default_baseline(store: &Store, run: &Run) -> Option<String> {
 // Live view
 // ---------------------------------------------------------------------------
 
+/// Colors for result labels in the "Runs by result" chart: a few shades per
+/// level, so NEEDS_REVIEW and QUARANTINED are both warnings but can be told
+/// apart.
+fn result_colors(labels: &[(String, Option<Level>)]) -> Vec<Color32> {
+    const GOODS: [Color32; 3] = [GOOD, Color32::from_rgb(70, 170, 160), Color32::from_rgb(150, 200, 90)];
+    const WARNS: [Color32; 3] = [WARN, Color32::from_rgb(235, 130, 70), Color32::from_rgb(185, 140, 230)];
+    const BADS: [Color32; 2] = [BAD, Color32::from_rgb(170, 60, 90)];
+    let mut used = [0usize; 3];
+    labels
+        .iter()
+        .map(|(_, level)| match level {
+            None => RUNNING,
+            Some(level) => {
+                let (shades, slot): (&[Color32], usize) = match level {
+                    Level::Good => (&GOODS, 0),
+                    Level::Warn => (&WARNS, 1),
+                    Level::Bad => (&BADS, 2),
+                };
+                used[slot] += 1;
+                shades[(used[slot] - 1) % shades.len()]
+            }
+        })
+        .collect()
+}
+
+/// A plot over the trend buckets: x is the bucket number, labelled with
+/// its hour or day.
+fn bucket_plot<'a>(id: &str, trends: &Trends, height: f32) -> Plot<'a> {
+    let labels: Vec<String> = (0..trends.buckets.len()).map(|i| trends.bucket_label(i)).collect();
+    let count = labels.len();
+    // About six labels across, on whole buckets.
+    let step = (count as f64 / 6.0).ceil().max(1.0);
+    Plot::new(id.to_string())
+        .height(height)
+        .include_x(-0.6)
+        .include_x(count as f64 - 0.4)
+        .include_y(0.0)
+        .y_axis_min_width(40.0)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .show_grid([false, true])
+        .x_grid_spacer(move |input: GridInput| {
+            let mut marks = Vec::new();
+            let mut x = (input.bounds.0 / step).ceil().max(0.0) * step;
+            while x <= input.bounds.1 && x < count as f64 {
+                // The library hides labels it thinks are closer than 60 points,
+                // judging by step_size. The spacing is already chosen above,
+                // so report a step wide enough that every label is drawn.
+                marks.push(GridMark { value: x, step_size: count as f64 });
+                x += step;
+            }
+            marks
+        })
+        .x_axis_formatter(move |mark: GridMark, _range| {
+            let index = mark.value.round();
+            if (mark.value - index).abs() > 0.01 || index < 0.0 {
+                return String::new();
+            }
+            labels.get(index as usize).cloned().unwrap_or_default()
+        })
+}
+
+/// "↑ 12% vs before" style note comparing a value with the previous window.
+/// `lower_is_better` picks which direction is shown as good.
+fn change_note(now: Option<f64>, before: Option<f64>, lower_is_better: bool, fmt: impl Fn(f64) -> String) -> Option<RichText> {
+    let (now, before) = (now?, before?);
+    let delta = now - before;
+    if delta.abs() < 1e-9 {
+        return Some(RichText::new("same as before").small().weak());
+    }
+    let arrow = if delta > 0.0 { "↑" } else { "↓" };
+    let better = (delta < 0.0) == lower_is_better;
+    Some(
+        RichText::new(format!("{arrow} {} vs before", fmt(delta.abs())))
+            .small()
+            .color(if better { GOOD } else { WARN }),
+    )
+}
+
+/// Series names with their colors, on one line above a chart (kept out of
+/// the plot so it never covers the data). Always takes one line of height,
+/// so charts side by side stay aligned.
+fn legend_row<'a>(ui: &mut egui::Ui, entries: impl Iterator<Item = (&'a str, Color32)>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new(" ").small());
+        for (name, color) in entries {
+            ui.label(RichText::new("■").small().color(color));
+            ui.label(RichText::new(name).small().weak());
+            ui.add_space(6.0);
+        }
+    });
+}
+
+/// A readout with an optional line under it.
+fn stat_with_note(ui: &mut egui::Ui, label: &str, value: &str, color: Option<Color32>, note: Option<RichText>) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).small().weak());
+        let text = RichText::new(value).size(18.0);
+        ui.label(match color {
+            Some(color) => text.color(color),
+            None => text,
+        });
+        ui.label(note.unwrap_or_else(|| RichText::new(" ").small()));
+    });
+    ui.add_space(18.0);
+}
+
+fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState) {
+    let mut solutions: Vec<&str> = store.runs.values().map(|run| run.solution.as_str()).collect();
+    solutions.sort_unstable();
+    solutions.dedup();
+    if !solutions.is_empty() && state.solution.as_deref().is_some_and(|name| !solutions.contains(&name)) {
+        state.solution = None;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label("Solution");
+        egui::ComboBox::from_id_salt("trend_solution")
+            .selected_text(state.solution.as_deref().unwrap_or("All solutions"))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.solution, None, "All solutions");
+                for name in &solutions {
+                    ui.selectable_value(&mut state.solution, Some(name.to_string()), *name);
+                }
+            });
+        ui.separator();
+        ui.label("Last");
+        for range in Range::ALL {
+            ui.selectable_value(&mut state.range, range, range.label());
+        }
+    });
+    ui.add_space(6.0);
+
+    let trends = trends::build(store.runs.values(), state.solution.as_deref(), state.range, Local::now());
+    let summary = &trends.summary;
+    // Nothing to compare with if the earlier window was empty.
+    let before = trends.previous.as_ref().filter(|previous| previous.runs > 0);
+    let per = match trends.grain {
+        trends::Grain::Hour => "hour",
+        trends::Grain::Day => "day",
+    };
+
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let pct = |v: f64| format!("{:.0} pts", v * 100.0);
+            stat_with_note(
+                ui,
+                "Runs",
+                &summary.runs.to_string(),
+                None,
+                // More or fewer runs is neither good nor bad, so no color.
+                before.map(|b| {
+                    let delta = summary.runs as i64 - b.runs as i64;
+                    RichText::new(match delta {
+                        0 => "same as before".to_string(),
+                        d if d > 0 => format!("↑ {d} vs before"),
+                        d => format!("↓ {} vs before", -d),
+                    })
+                    .small()
+                    .weak()
+                }),
+            );
+            let attention = summary.attention_rate();
+            stat_with_note(
+                ui,
+                "Need attention",
+                &attention.map_or("–".into(), fmt_pct),
+                attention.filter(|rate| *rate > 0.0).map(|_| WARN),
+                change_note(attention, before.and_then(|b| b.attention_rate()), true, pct),
+            );
+            let errors = summary.error_rate();
+            stat_with_note(
+                ui,
+                "Errors",
+                &errors.map_or("–".into(), fmt_pct),
+                errors.filter(|rate| *rate > 0.0).map(|_| BAD),
+                change_note(errors, before.and_then(|b| b.error_rate()), true, pct),
+            );
+            stat_with_note(
+                ui,
+                "Median time",
+                &summary.median_s.map_or("–".into(), fmt_secs),
+                None,
+                change_note(summary.median_s, before.and_then(|b| b.median_s), true, fmt_secs),
+            );
+            stat_with_note(ui, "95% finish within", &summary.p95_s.map_or("–".into(), fmt_secs), None, None);
+            stat_with_note(
+                ui,
+                "Tokens per run",
+                &summary.tokens_per_run.map_or("–".into(), fmt_count),
+                None,
+                change_note(summary.tokens_per_run, before.and_then(|b| b.tokens_per_run), true, fmt_count),
+            );
+        });
+        if before.is_some() {
+            ui.label(
+                RichText::new(format!(
+                    "\"Before\" is the {} just before this window. Eval runs are counted separately, below.",
+                    state.range.label()
+                ))
+                .small()
+                .weak(),
+            );
+        }
+        ui.add_space(8.0);
+
+        if summary.runs == 0 && trends.evals.is_empty() {
+            ui.label(RichText::new("No runs in this window.").weak());
+            return;
+        }
+
+        let chart_height = 170.0;
+        ui.columns(2, |columns| {
+            // --- Runs by result ------------------------------------------
+            let ui = &mut columns[0];
+            ui.label(RichText::new(format!("Runs per {per}, by result")).strong());
+            let colors = result_colors(&trends.labels);
+            legend_row(ui, trends.labels.iter().map(|(label, _)| label.as_str()).zip(colors.iter().copied()));
+            let mut charts: Vec<BarChart> = Vec::new();
+            for ((label, _), color) in trends.labels.iter().zip(colors) {
+                let bars = trends
+                    .buckets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, bucket)| {
+                        let count = bucket.results.get(label).copied().unwrap_or(0);
+                        Bar::new(i as f64, count as f64).width(0.8).fill(color).stroke(egui::Stroke::NONE)
+                    })
+                    .collect();
+                let chart = BarChart::new(label.clone(), bars)
+                    .color(color)
+                    .stack_on(&charts.iter().collect::<Vec<_>>());
+                charts.push(chart);
+            }
+            bucket_plot("trend_results", &trends, chart_height)
+                .show(ui, |plot| {
+                    for chart in charts {
+                        plot.bar_chart(chart);
+                    }
+                });
+
+            // --- Duration ------------------------------------------------
+            let ui = &mut columns[1];
+            ui.label(RichText::new("Run time (seconds)").strong());
+            let series = |value: fn(&trends::Bucket) -> Option<f64>| -> Vec<[f64; 2]> {
+                trends
+                    .buckets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, bucket)| value(bucket).map(|v| [i as f64, v]))
+                    .collect()
+            };
+            let median = series(trends::Bucket::median_s);
+            let p95 = series(trends::Bucket::p95_s);
+            let blue = Color32::from_rgb(90, 160, 245);
+            legend_row(ui, [("Median", blue), ("95th percentile", WARN)].into_iter());
+            bucket_plot("trend_duration", &trends, chart_height)
+                .show(ui, |plot| {
+                    plot.line(Line::new("95th percentile", PlotPoints::from(p95.clone())).color(WARN.gamma_multiply(0.7)).width(1.5));
+                    plot.points(Points::new("95th percentile", PlotPoints::from(p95)).color(WARN).radius(2.5));
+                    plot.line(Line::new("Median", PlotPoints::from(median.clone())).color(blue).width(2.0));
+                    plot.points(Points::new("Median", PlotPoints::from(median)).color(blue).radius(2.5));
+                });
+        });
+        ui.add_space(8.0);
+
+        ui.columns(2, |columns| {
+            // --- Tokens --------------------------------------------------
+            let ui = &mut columns[0];
+            ui.label(RichText::new("Tokens per run").strong());
+            legend_row(ui, std::iter::empty());
+            let violet = Color32::from_rgb(185, 140, 230);
+            let bars: Vec<Bar> = trends
+                .buckets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, bucket)| {
+                    bucket
+                        .tokens_per_run()
+                        .map(|v| Bar::new(i as f64, v).width(0.8).fill(violet).stroke(egui::Stroke::NONE))
+                })
+                .collect();
+            bucket_plot("trend_tokens", &trends, chart_height).show(ui, |plot| {
+                plot.bar_chart(BarChart::new("Tokens per run", bars).color(violet));
+            });
+
+            // --- Eval pass rate ------------------------------------------
+            let ui = &mut columns[1];
+            ui.label(RichText::new("Eval pass rate (%)").strong());
+            let mut datasets: Vec<&str> = trends.evals.iter().map(|e| e.dataset.as_str()).collect();
+            datasets.sort_unstable();
+            datasets.dedup();
+            let palette = [GOOD, Color32::from_rgb(90, 160, 245), WARN, Color32::from_rgb(185, 140, 230)];
+            legend_row(
+                ui,
+                datasets.iter().enumerate().map(|(n, dataset)| (*dataset, palette[n % palette.len()])),
+            );
+            bucket_plot("trend_evals", &trends, chart_height)
+                .include_y(100.0)
+                .show(ui, |plot| {
+                    for (n, dataset) in datasets.iter().enumerate() {
+                        let color = palette[n % palette.len()];
+                        // Points are placed by start time; the bar charts sit on
+                        // bucket centers, half a bucket further right.
+                        let points: Vec<[f64; 2]> = trends
+                            .evals
+                            .iter()
+                            .filter(|e| e.dataset == *dataset)
+                            .map(|e| [e.x - 0.5, e.pass_rate * 100.0])
+                            .collect();
+                        plot.line(Line::new(dataset.to_string(), PlotPoints::from(points.clone())).color(color.gamma_multiply(0.6)).width(1.5));
+                        plot.points(Points::new(dataset.to_string(), PlotPoints::from(points)).color(color).radius(4.0));
+                    }
+                });
+        });
+
+        // --- Model calls -------------------------------------------------
+        if !trends.models.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Model calls").strong());
+            egui::Grid::new("trend_model_table").striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
+                for heading in ["Model", "Calls", "Errors", "Median time", "Tokens/sec", "First token", "Tokens"] {
+                    ui.label(RichText::new(heading).weak());
+                }
+                ui.end_row();
+                for model in &trends.models {
+                    ui.label(&model.model);
+                    ui.label(model.calls.to_string());
+                    let errors = RichText::new(model.errors.to_string());
+                    ui.label(if model.errors > 0 { errors.color(BAD) } else { errors });
+                    ui.label(model.median_ms.map_or("–".into(), fmt_ms));
+                    ui.label(model.tokens_per_sec.map_or("–".into(), |v| format!("{v:.1}")));
+                    ui.label(model.ttft_ms.map_or("–".into(), fmt_ms));
+                    ui.label(fmt_count(model.tokens));
+                    ui.end_row();
+                }
+            });
+            ui.label(
+                RichText::new("Every model step in the window, from live and eval runs. Speed and first-token time show only for steps that reported them.")
+                    .small()
+                    .weak(),
+            );
+        }
+
+        // --- Latest eval per dataset and model ---------------------------
+        let rows = trends::latest_by_model(&trends.evals);
+        if !rows.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Latest eval for each dataset and model").strong());
+            egui::Grid::new("trend_eval_table").striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
+                for heading in ["Dataset", "Model", "Pass rate", "Mean score", "Cases", "Runs", "Last run"] {
+                    ui.label(RichText::new(heading).weak());
+                }
+                ui.end_row();
+                for (point, runs) in rows {
+                    ui.label(&point.dataset);
+                    ui.label(&point.model);
+                    ui.label(RichText::new(fmt_pct(point.pass_rate)).color(if point.pass_rate >= 1.0 {
+                        GOOD
+                    } else {
+                        ui.visuals().text_color()
+                    }));
+                    ui.label(format!("{:.2}", point.mean_score));
+                    ui.label(point.cases.to_string());
+                    ui.label(runs.to_string());
+                    ui.label(point.started.format("%b %-d %H:%M").to_string());
+                    ui.end_row();
+                }
+            });
+        }
+    });
+}
+
 fn live_view(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
     let now = Utc::now();
     let elapsed = run.elapsed_s(now);
@@ -419,6 +894,15 @@ fn live_view(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
         LiveSection::Charts => charts_section(ui, run),
         LiveSection::Log => log_section(ui, run),
     }
+}
+
+/// For tables and lists whose rows are clickable. Text in egui can normally
+/// be selected with the mouse, which means each piece of text claims the
+/// pointer: a row would only highlight and take clicks in the gaps between
+/// its words. This turns text selection off for what is drawn next in `ui`,
+/// so the whole row responds. The detail panels keep selectable text.
+fn rows_take_the_pointer(ui: &mut egui::Ui) {
+    ui.style_mut().interaction.selectable_labels = false;
 }
 
 /// A small "label over value" readout.
@@ -540,6 +1024,9 @@ fn steps_section(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
                             .color(step_color(step.event.step_type)),
                     );
                     ui.label(fmt_ms(step.event.duration_ms));
+                    if let Some(model) = &step.event.model {
+                        ui.label(model);
+                    }
                     for (name, value) in &step.event.metrics {
                         ui.label(RichText::new(format!("{name}: {}", fmt_number(*value))).weak());
                     }
@@ -556,6 +1043,7 @@ fn steps_section(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
     }
 
     let text_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+    rows_take_the_pointer(ui);
     TableBuilder::new(ui)
         .striped(true)
         .sense(egui::Sense::click())
@@ -900,6 +1388,7 @@ fn eval_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut EvalState)
         }
     };
 
+    rows_take_the_pointer(ui);
     TableBuilder::new(ui)
         .striped(true)
         .sense(egui::Sense::click())

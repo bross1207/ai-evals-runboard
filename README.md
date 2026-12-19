@@ -8,10 +8,12 @@ and shows:
   table with input and output, charts of any emitted metric, and the log.
 - **Evals**: one result per test case, with pass rate, score, time and cost,
   compared against a baseline run so regressions stand out.
+- **Trends**: all runs together, per hour or day. How many, how they came
+  out, how long they took, tokens per run, and eval pass rate over time.
 
 Runboard knows nothing about any particular solution. Anything that writes
 the event format in [SPEC.md](SPEC.md) shows up in it.
-
+![Runboard](/assets/runboard.png)
 ![Agent State](/assets/agent.png)
 ![Evals](/assets/evals.png)
 
@@ -20,6 +22,11 @@ the event format in [SPEC.md](SPEC.md) shows up in it.
     cargo run -- sample-runs     # look at the bundled sample runs
     cargo run                    # watch ~/.runboard/runs (the default)
     cargo test
+
+To see the Trends tab with two weeks of made-up history:
+
+    python3 examples/make_history.py
+    cargo run -- /tmp/runboard-history
 
 To watch a run arrive live, start `cargo run` in one terminal and in another:
 
@@ -58,18 +65,37 @@ Ready-made emitters, each a single file with no dependencies:
 | Node | `emitters/node/runboard.mjs` | `emitters/node/demo.mjs` |
 | Rust | the `Run` struct in `examples/demo_agent.rs` | same file |
 
+The Python emitter does the most for you: any function can report to the
+open run without being handed it (`@runboard.step`, `runboard.log`), steps
+nest by themselves, and `step.usage_from(response)` reads token counts from
+Ollama, OpenAI-style and Anthropic responses. Python and Node both record
+the host, process id and git commit, and end a run as an error if the
+program exits with it still open. [APP_INTEGRATION.md](APP_INTEGRATION.md)
+walks through adding it to a program.
+
 `schema/event.schema.json` is a JSON Schema for validating emitted events.
 
 ## Using the app
 
 - The left panel lists runs, newest first. "Jump to new runs" selects each
-  new run as it starts.
+  new run as it starts. The dot is green, amber or red for how the run came
+  out; a run can report its own outcome (`COMPLETED`, `QUARANTINED`), and an
+  amber one ran fine but wants a person to look. "Only runs needing
+  attention" hides the green ones, and the filter box matches outcomes too.
+  A run whose program died without ending it shows as "abandoned".
 - **Live**: click a bar in the timeline or a row in the table to see that
   step's input and output. Charts and Log are tabs under the timeline.
 - **Evals**: "Compare with" picks the baseline; it defaults to the previous
   eval run of the same solution and dataset. Click a column header to sort,
   click a row for the case detail. A case counts as regressed or improved
   when it flips between pass and fail, or its score moves by more than 0.05.
+- **Trends**: pick a solution and a window (24 hours to everything). The
+  readouts compare the window with the one just before it. "Need attention"
+  is the share of finished runs that ended amber or red. Runs are grouped by
+  the hour or day they started, in local time. Eval runs are left out of the
+  run counts and shown in their own chart and table, one row per dataset and
+  model. "Model calls" lists every model step in the window by model: how
+  many, errors, median time, and speed where the step reported it.
 - "Open folder…" switches to another folder of run files. `RUNBOARD_DIR`
   changes the default folder for both the app and the emitters.
 
@@ -81,16 +107,21 @@ Ready-made emitters, each a single file with no dependencies:
 | `schema/event.schema.json` | The same contract as a JSON Schema. |
 | `src/event.rs` | Parses one line into a typed event. |
 | `src/store.rs` | Builds runs from events; eval summary and comparison. |
+| `src/trends.rs` | Roll-ups across runs for the Trends tab. |
+| `src/host.rs` | This machine's name and whether a process is alive, for spotting abandoned runs. |
 | `src/watcher.rs` | Background thread that tails the folder. |
 | `src/app.rs` | The egui UI. |
 | `emitters/` | Emitter helpers and demos for Python and Node. |
 | `examples/demo_agent.rs` | Rust emitter and live demo. |
 | `examples/make_samples.py` | Regenerates `sample-runs/`. |
+| `examples/make_history.py` | Writes two weeks of made-up runs for trying the Trends tab. |
 | `sample-runs/` | One agent run and two comparable eval runs. |
 
 ## Ideas to extend
 
 - Nest child steps under their parent in the timeline (`parent` is in the spec)
-- A filter by solution, and deleting or archiving old runs
+- A solution filter on the run list, and deleting or archiving old runs
+- Compare two runs of the same input side by side
+- Group failed eval cases by what failed
 - Diff view between output and baseline output
 - A socket transport for remote agents
