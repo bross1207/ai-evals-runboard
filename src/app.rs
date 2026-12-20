@@ -24,6 +24,10 @@ pub(crate) const BAD: Color32 = Color32::from_rgb(235, 90, 80);
 pub(crate) const WARN: Color32 = Color32::from_rgb(240, 180, 60);
 pub(crate) const RUNNING: Color32 = Color32::from_rgb(90, 170, 250);
 
+/// The version in Cargo.toml, shown in the top right corner.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Where that version label links to.
+const RELEASES_URL: &str = "https://github.com/bross1207/ai-evals-runboard/releases";
 const LIVENESS_CHECK_EVERY: Duration = Duration::from_secs(2);
 
 fn step_color(step_type: StepType) -> Color32 {
@@ -267,6 +271,13 @@ impl RunboardApp {
                 }
             ui.label(RichText::new(self.folder.display().to_string()).monospace().weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Right to left: the version sits in the corner, the counts beside it.
+                ui.add(egui::Hyperlink::from_label_and_url(
+                    RichText::new(format!("v{VERSION}")).weak(),
+                    RELEASES_URL,
+                ))
+                .on_hover_text(format!("Runboard {VERSION}. Click to see all releases on GitHub."));
+                ui.separator();
                 if self.store.bad_lines > 0 {
                     ui.label(
                         RichText::new(format!("{} unreadable lines skipped", self.store.bad_lines))
