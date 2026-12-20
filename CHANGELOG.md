@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-20: download for macOS
+
+### Added
+
+- README: a "Download" section and a link under the introduction, both
+  pointing at the latest GitHub release, for the signed and notarized
+  `Runboard-<version>.dmg` (Apple silicon, macOS 11 or newer).
+- The version from `Cargo.toml` is shown in the top right corner of the
+  window. Clicking it opens the releases page on GitHub.
+
+### Notes
+
+- The disk image is built with the separate `~/dev/app_signing/sign-app.sh`
+  script, not by anything in this repository. Each new version has to be
+  signed and notarized again and attached to a new release.
+- The download link only works once a release with the `.dmg` attached is
+  published.
+
 ## 2026-12-19, fourth update: building on Windows
 
 ### Added
@@ -10,6 +28,13 @@
 - `assets/icon.ico`, the icon for that shortcut.
 - README: what you need to build on a Mac, and a "Build it on Windows"
   section.
+
+### Changed
+
+- The macOS bundle identifier is now `io.github.bross1207.runboard` (was
+  `dev.local.runboard`), ahead of signed releases. Run files are not
+  affected: they stay in `~/.runboard/runs`. Rebuild and reinstall with
+  `bash scripts/bundle-macos.sh --install` to pick it up.
 
 ### Not verified
 

@@ -10,7 +10,7 @@ set -euo pipefail
 
 APP_NAME="Runboard"
 BIN_NAME="runboard"
-BUNDLE_ID="dev.local.runboard"
+BUNDLE_ID="io.github.bross1207.runboard"
 
 if [[ "$(uname)" != "Darwin" ]]; then
   echo "This script builds a macOS app and must be run on a Mac." >&2

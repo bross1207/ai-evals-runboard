@@ -16,6 +16,9 @@ Runboard knows nothing about any particular solution. Anything that writes
 the event format in [SPEC.md](SPEC.md) shows up in it. There is no server:
 your program appends lines to a file and Runboard reads them.
 
+**[Download for macOS](https://github.com/bross1207/ai-evals-runboard/releases/latest)**
+(Apple silicon) · [build from source](#run) · [build on Windows](#build-it-on-windows)
+
 ![The Live tab: a run's timeline of steps, with the step table below](assets/agent.png)
 
 ## What it shows
@@ -120,6 +123,27 @@ The left panel lists runs, newest first.
 - "Open folder…" switches to another folder of run files. `RUNBOARD_DIR`
   changes the default folder for both the app and the emitters.
 
+## Download
+
+**macOS, Apple silicon (M1 or later), macOS 11 or newer**
+
+1. Get `Runboard-<version>.dmg` from the
+   [latest release](https://github.com/bross1207/ai-evals-runboard/releases/latest).
+2. Open it and drag Runboard into Applications.
+3. Start it from Launchpad or Spotlight.
+
+The app is signed with a Developer ID and notarized by Apple, so it opens
+with the usual "downloaded from the internet" prompt and nothing more.
+
+Runboard watches `~/.runboard/runs` and starts out empty. To have something
+to look at straight away, download the repository (Code → Download ZIP),
+then use "Open folder…" in the app and pick its `sample-runs` folder. To
+send it your own runs, see [Adding it to a solution](#adding-it-to-a-solution).
+
+There is no download for Intel Macs, Windows or Linux yet. On those, build
+it yourself: see [Run](#run) below, or
+[Build it on Windows](#build-it-on-windows).
+
 ## Run
 
     cargo run -- sample-runs     # look at the bundled sample runs
@@ -141,7 +165,8 @@ The first build takes a few minutes.
 
 ## Add this to the Applications Folder
 
-You need [Rust](https://rustup.rs) and Apple's command line tools
+This is for a copy you build yourself; the [download](#download) is already
+an app. You need [Rust](https://rustup.rs) and Apple's command line tools
 (`xcode-select --install`). Then, from the project folder:
 
     bash scripts/bundle-macos.sh             # builds target/release/bundle/Runboard.app
