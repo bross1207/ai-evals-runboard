@@ -495,6 +495,33 @@ def set_outcome(outcome, level=None):
         run.set_outcome(outcome, level)
 
 
+def feedback(run_id, rating, reason=None, note=None, folder=None):
+    """Records a person's verdict on a finished run: "good", "bad", or
+    "none" to withdraw one. Call it when your own user rates an answer:
+
+        runboard.feedback(run_id, "bad", reason="wrong value")
+
+    `run_id` is `Run.id` of the run that produced the answer, so keep it
+    with the answer. Returns False if the run's file isn't there."""
+    if rating not in ("good", "bad", "none"):
+        raise ValueError('rating must be "good", "bad" or "none"')
+    folder = Path(folder or os.environ.get("RUNBOARD_DIR") or Path.home() / ".runboard" / "runs")
+    path = folder / f"{run_id}.jsonl"
+    event = {"v": VERSION, "ts": _now(), "run": run_id, "kind": "feedback", "rating": rating}
+    if reason and rating != "none":
+        event["reason"] = " ".join(str(reason).split())[:80]
+    if note and rating != "none":
+        event["note"] = str(note)
+    try:
+        if not path.is_file():
+            return False
+        with open(path, "a", encoding="utf-8") as file:
+            file.write(json.dumps(event, ensure_ascii=False) + "\n")
+        return True
+    except OSError:
+        return False
+
+
 def bind(fn):
     """Wraps `fn` so it reports to the run and step that are open now, even
     when it is called on another thread. Threads don't inherit them otherwise:

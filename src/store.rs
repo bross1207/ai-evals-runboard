@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 
-use crate::event::{Body, CaseEvent, Event, Level, RunType, StepEvent, StepType};
+use crate::event::{Body, CaseEvent, Event, FeedbackEvent, Level, Rating, RunType, StepEvent, StepType};
 
 /// An unfinished run with no known process is taken as abandoned after
 /// this long without a new event.
@@ -97,6 +97,18 @@ pub struct Run {
     /// No `run.end`, and the program that was writing it is gone. Set by
     /// `Store::find_abandoned`, cleared if the run writes again.
     pub abandoned: bool,
+    /// A person's latest verdict on the run, if anyone gave one.
+    pub feedback: Option<Feedback>,
+    /// Eval sets this run was added to: (set name, case id).
+    pub promoted: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Feedback {
+    pub rating: Rating,
+    pub reason: Option<String>,
+    pub note: Option<String>,
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,6 +180,8 @@ impl Run {
             totals: Totals::default(),
             prompts: HashMap::new(),
             abandoned: false,
+            feedback: None,
+            promoted: Vec::new(),
         }
     }
 
@@ -176,6 +190,13 @@ impl Run {
     }
 
     fn apply(&mut self, event: Event) {
+        // Feedback is written by a person, later, not by the run's program:
+        // it says nothing about whether the run is still going or how long
+        // it took, so it leaves the clock and the abandoned flag alone.
+        if let Body::Feedback(feedback) = event.body {
+            self.apply_feedback(feedback, event.ts);
+            return;
+        }
         self.abandoned = false; // it is evidently still writing
         self.last_event = self.last_event.max(event.ts);
         let at_s = self.seconds(event.ts);
@@ -232,8 +253,45 @@ impl Run {
                 self.totals.add(&case.metrics);
                 self.cases.push(Case { event: case });
             }
-            Body::Unknown(_) => {}
+            Body::Feedback(_) | Body::Unknown(_) => {}
         }
+    }
+
+    /// The latest rating wins; a rating of none withdraws it. Being added
+    /// to an eval set is remembered separately and never withdrawn.
+    fn apply_feedback(&mut self, event: FeedbackEvent, at: DateTime<Utc>) {
+        if let (Some(dataset), Some(case)) = (&event.dataset, &event.case) {
+            let entry = (dataset.clone(), case.clone());
+            if !self.promoted.contains(&entry) {
+                self.promoted.push(entry);
+            }
+            // A line that only records the promotion carries no verdict.
+            if event.rating.is_none() && event.reason.is_none() && event.note.is_none() {
+                return;
+            }
+        }
+        self.feedback =
+            event.rating.map(|rating| Feedback { rating, reason: event.reason, note: event.note, at });
+    }
+
+    /// What the run was asked: its title, or failing that the input of
+    /// its first step.
+    pub fn main_input(&self) -> Option<&str> {
+        self.title.as_deref().or_else(|| self.steps.iter().find_map(|step| step.event.input.as_deref()))
+    }
+
+    /// What the run produced: the output of its last model call, or
+    /// failing that of its last step that has one.
+    pub fn main_output(&self) -> Option<&str> {
+        fn output(step: &Step) -> Option<&str> {
+            step.event.output.as_deref().filter(|text| !text.trim().is_empty())
+        }
+        self.steps
+            .iter()
+            .rev()
+            .filter(|step| step.event.step_type == StepType::Llm)
+            .find_map(output)
+            .or_else(|| self.steps.iter().rev().find_map(output))
     }
 
     /// What `run.start` said, or a guess from the content if it's missing.

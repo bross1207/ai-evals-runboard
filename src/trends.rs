@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Local, NaiveDateTime, Timelike};
 
-use crate::event::{Level, RunType, StepType};
+use crate::event::{Level, Rating, RunType, StepType};
+use crate::prices::{self, Prices};
 use crate::store::Run;
 
 /// How far back to look.
@@ -86,6 +87,13 @@ pub struct Bucket {
     /// Seconds, for finished runs.
     pub durations: Vec<f64>,
     pub tokens: f64,
+    /// Dollars: what runs reported plus what the price list adds.
+    pub cost: f64,
+    /// Finished runs with a good result.
+    pub good: usize,
+    /// Runs a person rated.
+    pub rated_good: usize,
+    pub rated_bad: usize,
 }
 
 impl Bucket {
@@ -128,10 +136,14 @@ pub struct ModelStats {
     /// Median time to first token, from steps that reported `ttft_ms`.
     pub ttft_ms: Option<f64>,
     pub tokens: f64,
+    /// Dollars for this model's calls. None when none of them could be
+    /// costed (no reported cost and no price for the model).
+    pub cost: Option<f64>,
 }
 
 #[derive(Default)]
 struct ModelTally {
+    cost: Option<f64>,
     calls: usize,
     errors: usize,
     durations: Vec<f64>,
@@ -142,7 +154,7 @@ struct ModelTally {
 
 /// Adds a run's model calls to the tally. A step that doesn't name its
 /// model is counted under the run's `model` attribute.
-fn tally_models(run: &Run, tally: &mut BTreeMap<String, ModelTally>) {
+fn tally_models(run: &Run, prices: &Prices, tally: &mut BTreeMap<String, ModelTally>) {
     for step in run.steps.iter().filter(|step| step.event.step_type == StepType::Llm) {
         let model = step
             .event
@@ -153,6 +165,9 @@ fn tally_models(run: &Run, tally: &mut BTreeMap<String, ModelTally>) {
         let entry = tally.entry(model).or_default();
         let metric = |name: &str| step.event.metrics.get(name).copied();
         entry.calls += 1;
+        if let Some(usd) = prices::step_cost(step, run, prices).usd() {
+            *entry.cost.get_or_insert(0.0) += usd;
+        }
         entry.tokens += metric("input_tokens").unwrap_or(0.0) + metric("output_tokens").unwrap_or(0.0);
         if step.event.ok {
             entry.durations.push(step.event.duration_ms);
@@ -174,9 +189,25 @@ pub struct Summary {
     pub median_s: Option<f64>,
     pub p95_s: Option<f64>,
     pub tokens_per_run: Option<f64>,
+    pub cost: f64,
+    /// Finished runs with a good result.
+    pub good: usize,
+    pub rated_good: usize,
+    pub rated_bad: usize,
 }
 
 impl Summary {
+    pub fn cost_per_run(&self) -> Option<f64> {
+        (self.runs > 0 && self.cost > 0.0).then(|| self.cost / self.runs as f64)
+    }
+
+    /// Everything spent in the window, failures included, divided by the
+    /// runs that came out well: what a good result actually costs.
+    pub fn cost_per_good_result(&self) -> Option<f64> {
+        (self.good > 0 && self.cost > 0.0).then(|| self.cost / self.good as f64)
+    }
+
+
     /// Share of finished runs that need a look.
     pub fn attention_rate(&self) -> Option<f64> {
         (self.finished > 0).then(|| self.attention as f64 / self.finished as f64)
@@ -199,6 +230,8 @@ pub struct Trends {
     pub evals: Vec<EvalPoint>,
     /// Model calls in the window, busiest model first.
     pub models: Vec<ModelStats>,
+    /// Why people rated runs bad, most common reason first.
+    pub bad_reasons: Vec<(String, usize)>,
     pub summary: Summary,
     /// The same totals for the window of equal length just before this
     /// one. None for `Range::All`.
@@ -229,6 +262,7 @@ pub fn build<'a>(
     solution: Option<&str>,
     range: Range,
     now: DateTime<Local>,
+    prices: &Prices,
 ) -> Trends {
     let wanted = |run: &&Run| solution.is_none_or(|name| run.solution == name);
     let local = |run: &Run| run.started.with_timezone(&Local);
@@ -249,6 +283,7 @@ pub fn build<'a>(
     let mut all_durations = Vec::new();
     let mut previous_runs = Vec::new();
     let mut model_tally = BTreeMap::new();
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
 
     for run in runs.filter(wanted) {
         let started = local(run);
@@ -263,7 +298,11 @@ pub fn build<'a>(
                 }
             continue;
         }
-        tally_models(run, &mut model_tally);
+        tally_models(run, prices, &mut model_tally);
+        if let Some(feedback) = run.feedback.as_ref().filter(|feedback| feedback.rating == Rating::Bad) {
+            let reason = feedback.reason.clone().unwrap_or_else(|| NO_REASON.to_string());
+            *reasons.entry(reason).or_default() += 1;
+        }
         let offset = (started.naive_local() - first).num_seconds().max(0);
         if run.run_type() == RunType::Eval {
             let summary = run.eval_summary();
@@ -283,7 +322,7 @@ pub fn build<'a>(
         }
 
         let bucket = &mut buckets[((offset / width) as usize).min(count - 1)];
-        add(bucket, run);
+        add(bucket, run, prices);
         if let Some(end) = &run.ended {
             all_durations.push(end.at_s);
         }
@@ -301,7 +340,7 @@ pub fn build<'a>(
         let mut bucket = Bucket::default();
         let mut durations = Vec::new();
         for run in previous_runs.iter().filter(|run| run.run_type() == RunType::Agent) {
-            add(&mut bucket, run);
+            add(&mut bucket, run, prices);
             durations.extend(run.ended.as_ref().map(|end| end.at_s));
         }
         summarize(std::slice::from_ref(&bucket), &durations)
@@ -317,14 +356,19 @@ pub fn build<'a>(
             tokens_per_sec: percentile(&tally.speeds, 0.5),
             ttft_ms: percentile(&tally.first_tokens, 0.5),
             tokens: tally.tokens,
+            cost: tally.cost,
         })
         .collect();
     models.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.model.cmp(&b.model)));
+
+    let mut bad_reasons: Vec<(String, usize)> = reasons.into_iter().collect();
+    bad_reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     Trends {
         grain,
         first,
         models,
+        bad_reasons,
         summary: summarize(&buckets, &all_durations),
         buckets,
         labels,
@@ -337,8 +381,17 @@ fn attr(run: &Run, key: &str) -> String {
     run.attrs.get(key).cloned().unwrap_or_else(|| "(none)".to_string())
 }
 
-fn add(bucket: &mut Bucket, run: &Run) {
+/// Shown for a bad rating that came without a reason.
+pub const NO_REASON: &str = "(no reason given)";
+
+fn add(bucket: &mut Bucket, run: &Run, prices: &Prices) {
     bucket.runs += 1;
+    bucket.cost += prices::run_cost(run, prices).usd;
+    match run.feedback.as_ref().map(|feedback| feedback.rating) {
+        Some(Rating::Good) => bucket.rated_good += 1,
+        Some(Rating::Bad) => bucket.rated_bad += 1,
+        None => {}
+    }
     *bucket.results.entry(run.result_label().to_string()).or_default() += 1;
     bucket.tokens += run.totals.input_tokens + run.totals.output_tokens;
     if let Some(end) = &run.ended {
@@ -347,8 +400,10 @@ fn add(bucket: &mut Bucket, run: &Run) {
         if run.needs_attention() {
             bucket.attention += 1;
         }
-        if run.result_level() == Some(Level::Bad) {
-            bucket.errors += 1;
+        match run.result_level() {
+            Some(Level::Bad) => bucket.errors += 1,
+            Some(Level::Good) => bucket.good += 1,
+            _ => {}
         }
     }
 }
@@ -364,6 +419,10 @@ fn summarize(buckets: &[Bucket], durations: &[f64]) -> Summary {
         median_s: percentile(durations, 0.5),
         p95_s: percentile(durations, 0.95),
         tokens_per_run: (runs > 0).then(|| tokens / runs as f64),
+        cost: buckets.iter().map(|b| b.cost).sum(),
+        good: buckets.iter().map(|b| b.good).sum(),
+        rated_good: buckets.iter().map(|b| b.rated_good).sum(),
+        rated_bad: buckets.iter().map(|b| b.rated_bad).sum(),
     }
 }
 
@@ -455,7 +514,7 @@ mod tests {
         agent(&mut store, "old", "inv", ts(now, 30.0), 99, FAILED, 500); // previous window
         agent(&mut store, "other", "chat", ts(now, 0.5), 7, OK, 100);
 
-        let trends = build(store.runs.values(), Some("inv"), Range::Day, now);
+        let trends = build(store.runs.values(), Some("inv"), Range::Day, now, &Prices::default());
         assert_eq!(trends.grain, Grain::Hour);
         // 12:00 yesterday through 12:00 today.
         assert_eq!(trends.buckets.len(), 25);
@@ -494,7 +553,7 @@ mod tests {
         assert_eq!(before.median_s, Some(99.0));
 
         // Every solution together picks up the other one's run.
-        let all = build(store.runs.values(), None, Range::Day, now);
+        let all = build(store.runs.values(), None, Range::Day, now, &Prices::default());
         assert_eq!(all.summary.runs, 5);
     }
 
@@ -506,7 +565,7 @@ mod tests {
         agent(&mut store, "two-days", "inv", ts(now, 49.0), 10, OK, 100);
         agent(&mut store, "ten-days", "inv", ts(now, 240.0), 10, FAILED, 100);
 
-        let week = build(store.runs.values(), None, Range::Week, now);
+        let week = build(store.runs.values(), None, Range::Week, now, &Prices::default());
         assert_eq!(week.grain, Grain::Day);
         assert_eq!(week.buckets.len(), 8); // Dec 11 through Dec 18
         assert_eq!(week.bucket_label(0), "Dec 11");
@@ -517,7 +576,7 @@ mod tests {
         assert_eq!(week.previous.as_ref().unwrap().runs, 1);
 
         // "All" starts at the first run and has nothing to compare with.
-        let all = build(store.runs.values(), None, Range::All, now);
+        let all = build(store.runs.values(), None, Range::All, now, &Prices::default());
         assert_eq!(all.bucket_label(0), "Dec 8");
         assert_eq!(all.buckets.len(), 11);
         assert_eq!(all.summary.runs, 3);
@@ -526,13 +585,13 @@ mod tests {
 
     #[test]
     fn an_empty_store_still_gives_a_window() {
-        let trends = build(Store::default().runs.values(), None, Range::Week, noon());
+        let trends = build(Store::default().runs.values(), None, Range::Week, noon(), &Prices::default());
         assert_eq!(trends.buckets.len(), 8);
         assert_eq!(trends.summary, Summary::default());
         assert_eq!(trends.summary.attention_rate(), None);
         assert!(trends.labels.is_empty() && trends.evals.is_empty());
 
-        let all = build(Store::default().runs.values(), None, Range::All, noon());
+        let all = build(Store::default().runs.values(), None, Range::All, noon(), &Prices::default());
         assert_eq!(all.buckets.len(), 1);
     }
 
@@ -558,7 +617,7 @@ mod tests {
         for line in &lines {
             store.apply(parse_line(line).unwrap());
         }
-        let trends = build(store.runs.values(), None, Range::Day, now);
+        let trends = build(store.runs.values(), None, Range::Day, now, &Prices::default());
         assert_eq!(trends.models.len(), 2);
         let qwen = &trends.models[0];
         assert_eq!((qwen.model.as_str(), qwen.calls, qwen.errors), ("qwen", 4, 1));
@@ -571,7 +630,45 @@ mod tests {
         assert_eq!((other.model.as_str(), other.calls, other.tokens_per_sec), ("run-model", 1, None));
 
         // Outside the window: nothing.
-        assert!(build(store.runs.values(), None, Range::Day, now - Duration::days(3)).models.is_empty());
+        assert!(build(store.runs.values(), None, Range::Day, now - Duration::days(3), &Prices::default()).models.is_empty());
+    }
+
+    #[test]
+    fn cost_and_feedback_are_rolled_up() {
+        let now = noon();
+        let mut store = Store::default();
+        // Three runs of a million input tokens each: two good, one failed.
+        agent(&mut store, "a", "inv", ts(now, 3.0), 5, OK, 1_000_000);
+        agent(&mut store, "b", "inv", ts(now, 2.0), 5, OK, 1_000_000);
+        agent(&mut store, "c", "inv", ts(now, 1.0), 5, FAILED, 1_000_000);
+        for line in [
+            format!(r#"{{"v":1,"ts":"{}","run":"a","kind":"feedback","rating":"good"}}"#, ts(now, 0.5)),
+            format!(r#"{{"v":1,"ts":"{}","run":"b","kind":"feedback","rating":"bad","reason":"wrong total"}}"#, ts(now, 0.5)),
+            format!(r#"{{"v":1,"ts":"{}","run":"c","kind":"feedback","rating":"bad"}}"#, ts(now, 0.5)),
+        ] {
+            store.apply(parse_line(&line).unwrap());
+        }
+        // The steps name no model, so the price is found through the run... which
+        // names none either: nothing can be costed.
+        let unpriced = build(store.runs.values(), None, Range::Day, now, &Prices::default());
+        assert_eq!(unpriced.summary.cost, 0.0);
+        assert_eq!(unpriced.summary.cost_per_good_result(), None);
+        assert_eq!(unpriced.models[0].cost, None);
+
+        for id in ["a", "b", "c"] {
+            store.runs.get_mut(id).unwrap().attrs.insert("model".into(), "hosted-large".into());
+        }
+        let prices = Prices { by_model: [("hosted".to_string(), prices::Price { input: 2.0, output: 8.0 })].into() };
+        let trends = build(store.runs.values(), None, Range::Day, now, &prices);
+        let s = &trends.summary;
+        assert!((s.cost - 6.0).abs() < 1e-9);
+        assert_eq!((s.good, s.rated_good, s.rated_bad), (2, 1, 2));
+        assert_eq!(s.cost_per_run(), Some(2.0));
+        // $6 spent, two good results: the failed run's cost is carried by the good ones.
+        assert_eq!(s.cost_per_good_result(), Some(3.0));
+        assert_eq!(trends.models[0].cost, Some(6.0));
+        assert_eq!(trends.bad_reasons, [(NO_REASON.to_string(), 1), ("wrong total".to_string(), 1)]);
+        assert_eq!(trends.buckets.iter().map(|b| b.cost).sum::<f64>(), 6.0);
     }
 
     #[test]
@@ -582,7 +679,7 @@ mod tests {
         eval(&mut store, "e2", ts(now, 36.0), "qwen3.8", &[true, true, true, false]);
         eval(&mut store, "e3", ts(now, 12.0), "qwen3.8", &[true, true, true, true]);
 
-        let trends = build(store.runs.values(), None, Range::Week, now);
+        let trends = build(store.runs.values(), None, Range::Week, now, &Prices::default());
         assert_eq!(trends.summary.runs, 0);
         assert_eq!(trends.evals.len(), 3);
         let rates: Vec<f64> = trends.evals.iter().map(|e| e.pass_rate).collect();
