@@ -7,6 +7,8 @@ and shows what your AI programs did, how well, and how that is changing.
 | | |
 |---|---|
 | [Live](#live-one-run-step-by-step) | One run, step by step, as it happens |
+| [Feedback](#feedback-rate-a-run-and-keep-the-bad-ones-as-test-cases) | Rate a run, and save it as a test case for your eval |
+| [Cost](#cost-what-the-runs-cost) | What runs cost, from token counts and a price list |
 | [Compare](#compare-two-runs-side-by-side) | Two runs of the same input, side by side |
 | [Evals](#evals-results-per-test-case) | Results per test case against a baseline, and what failed |
 | [Trends](#trends-all-runs-over-time) | All runs over time, per hour or day |
@@ -38,6 +40,8 @@ of any metric the run emitted, and its log.
 
 ### Feedback: rate a run, and keep the bad ones as test cases
 
+![Feedback: a run rated Bad with a reason and a note, and the form that adds it to an eval set](assets/feedback.png)
+
 Once a run has ended, a row above its timeline takes your verdict.
 
 - **Good** or **Bad** rates the run. With Bad, give a short reason
@@ -60,8 +64,11 @@ the Python emitter.
 
 ### Cost: what the runs cost
 
+![The Model prices window: input and output price per million tokens for each model](assets/model-prices.png)
+
 A step that reports `cost_usd` is taken at its word. For the rest, Runboard
-works the cost out from token counts and a price list.
+works the cost out from token counts and a price list. The totals are on
+the [Trends](#trends-all-runs-over-time) tab.
 
 - **Model prices…** on the Trends tab edits the list: dollars per million
   input and output tokens, per model name. A name also covers every model
@@ -112,7 +119,7 @@ from the `failures` a case reports (see [SPEC.md](SPEC.md)), or its error.
 
 ### Trends: all runs over time
 
-![The Trends tab: runs per day by result, run time, tokens per run, eval pass rate, and a table of model calls](assets/runboard.png)
+![The Trends tab: readouts including cost and rated bad, runs per day by result, run time, tokens per run, eval pass rate, model calls with cost, and why runs were rated bad](assets/runboard.png)
 
 All runs together, per hour or per day: how many, how they came out, how
 long they took, tokens per run, and eval pass rate over time.
@@ -198,6 +205,10 @@ To see the Trends tab with two weeks of made-up history:
 
     python3 examples/make_history.py
     cargo run -- /tmp/runboard-history
+
+Some of those runs carry a reviewer's rating, and the folder gets a
+`prices.json` with made-up prices, so the feedback and cost figures have
+something to show.
 
 To watch a run arrive live, start `cargo run` in one terminal and in another:
 
@@ -311,7 +322,7 @@ walks through adding it to a program.
 | `emitters/` | Emitter helpers and demos for Python and Node. |
 | `examples/demo_agent.rs` | Rust emitter and live demo. |
 | `examples/make_samples.py` | Regenerates `sample-runs/`. |
-| `examples/make_history.py` | Writes two weeks of made-up runs for trying the Trends tab. |
+| `examples/make_history.py` | Writes two weeks of made-up runs, with ratings and made-up prices, for trying the Trends tab. |
 | `sample-runs/` | One agent run and two comparable eval runs. |
 
 ## Ideas to extend

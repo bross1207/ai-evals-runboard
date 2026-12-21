@@ -22,6 +22,13 @@
 - SPEC.md: section 3.9 (`feedback`), section 10 (eval sets), section 11
   (model prices). The JSON Schema covers `feedback`.
 
+- README: sections and screenshots for feedback and cost. All the
+  screenshots were taken again, so every one shows the current window
+  (the "Only runs rated bad" filter, the feedback row, the version label).
+- `examples/make_history.py` also writes ratings on some runs and a
+  `prices.json` with made-up prices, so Trends has feedback and cost to
+  show. An existing `prices.json` is left alone.
+
 ### Notes
 
 - No change to `v`: `feedback` is a new optional event kind, which older

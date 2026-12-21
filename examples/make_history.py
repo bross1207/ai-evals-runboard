@@ -7,6 +7,12 @@
 The story in the data: an invoice pipeline that switched models five days
 ago. Since then runs are faster, fewer need review, and the eval improved.
 Deterministic: the same files every time, ending "now".
+
+Some runs carry a reviewer's rating (Good or Bad, with a reason), and the
+folder gets a prices.json so the cost figures have something to show. The
+prices are made up: they stand for "what this would cost on a hosted
+model", not for any provider's real price. An existing prices.json is
+left alone.
 """
 
 import json
@@ -21,6 +27,8 @@ for old in folder.glob("*.jsonl"):
     old.unlink()
 
 rng = random.Random(7)
+# Ratings draw from their own generator, so adding them changed no run.
+reviewer = random.Random(11)
 now = datetime.now(timezone.utc)
 DAYS = 14
 SWITCH = 5  # days ago the model changed
@@ -39,6 +47,11 @@ class Writer:
         event = {"v": 1, "ts": stamp(t), "run": self.id, "kind": kind}
         event.update({k: v for k, v in fields.items() if v is not None})
         self.lines.append(json.dumps(event, ensure_ascii=False))
+
+    def rate(self, ended, rating, reason=None, note=None):
+        """A reviewer's verdict, given some hours after the run ended."""
+        at = min(ended + timedelta(hours=reviewer.uniform(0.5, 20)), now - timedelta(minutes=1))
+        self.emit(max(at, ended), "feedback", rating=rating, reason=reason, note=note)
 
     def save(self):
         (folder / f"{self.id}.jsonl").write_text("\n".join(self.lines) + "\n", encoding="utf-8")
@@ -105,8 +118,23 @@ def document_run(start, model, new_model, number, force=None):
                metrics={"input_tokens": tokens_in + 700, "output_tokens": tokens_out})
         w.emit(t, "log", level="warn", message="line items sum to 3150.00 but subtotal is 3420.00")
         w.emit(t, "run.end", status="ok", outcome="NEEDS_REVIEW", outcome_level="warn")
+        # About half the flagged runs got looked at. The older model's
+        # habit of leaving payment terms empty shows up in the reasons.
+        if reviewer.random() < 0.55:
+            if not new_model and reviewer.random() < 0.6:
+                w.rate(t, "bad", "payment terms missing")
+            elif reviewer.random() < 0.75:
+                w.rate(t, "bad", "line items don't add up",
+                       "Freight was read as 40% of the subtotal; the PDF says 270.00.")
+            else:
+                w.rate(t, "good", note="The invoice itself is wrong; flagging it was right.")
     else:
         w.emit(t, "run.end", status="ok", outcome="COMPLETED", outcome_level="good")
+        roll = reviewer.random()
+        if roll < 0.04:
+            w.rate(t, "bad", "wrong due date")
+        elif roll < 0.16:
+            w.rate(t, "good")
     w.save()
 
 
@@ -163,5 +191,13 @@ for n in range(24):
            metrics={"input_tokens": rng.randrange(8000, 40000), "output_tokens": rng.randrange(500, 4000)})
     w.emit(t, "run.end", status="ok" if rng.random() > 0.15 else "error")
     w.save()
+
+# Made-up prices, in dollars per million tokens, so Trends has costs to show.
+prices = folder / "prices.json"
+if not prices.exists():
+    prices.write_text(json.dumps({
+        "qwen3.8:27b": {"input": 0.40, "output": 1.20},
+        "qwen2.5-coder:32b": {"input": 0.90, "output": 0.90},
+    }, indent=2) + "\n", encoding="utf-8")
 
 print(f"Wrote {len(list(folder.glob('*.jsonl')))} runs to {folder}")

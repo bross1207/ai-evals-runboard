@@ -1273,7 +1273,7 @@ fn feedback_row(ui: &mut egui::Ui, run: &Run, store: &Store, form: &mut Feedback
                     egui::TextEdit::multiline(&mut form.must_include)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
-                        .hint_text("450 N·m\nSB-2025-03"),
+                        .hint_text("a phrase\nanother phrase"),
                 );
             });
             ui.horizontal(|ui| {
