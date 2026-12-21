@@ -250,6 +250,35 @@ appear in the file before the first step that refers to it.
 {"v":1,"ts":"2026-12-16T21:54:03.150Z","run":"20261216-215403-k3f9","kind":"prompt","id":"p1","text":"You are an invoice agent. Return only JSON..."}
 ```
 
+### 3.9 `feedback` (optional)
+
+A person's verdict on a run. Unlike every other kind it is written after
+the run has ended, and usually not by the program that produced the run:
+Runboard appends one when you rate a run, and an application can append
+one when its own user clicks a thumbs-up or thumbs-down. It goes in the
+run's own file, so the verdict travels with the run.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `rating` | string | no | `"good"`, `"bad"`, or `"none"` to withdraw an earlier rating. |
+| `reason` | string | no | A short name for what was wrong or right, e.g. `"wrong value"`. At most 80 characters, one line. Viewers group runs by it, so reuse the same words. |
+| `note` | string | no | Anything longer. |
+| `dataset` | string | no | With `case`: the run was added to this eval set (section 10). |
+| `case` | string | no | The id the run got in that eval set. |
+
+A run may have several `feedback` lines; the last one with a `rating`
+wins. A line with `dataset` and `case` and no `rating` only records that
+the run was added to an eval set and leaves the rating as it was.
+
+A `feedback` line's `ts` is when the verdict was given. Readers MUST NOT
+use it as evidence that the run is still going, or count it towards the
+run's duration.
+
+```json
+{"v":1,"ts":"2026-12-21T09:12:40.000Z","run":"20261216-215403-k3f9","kind":"feedback","rating":"bad","reason":"wrong value","note":"Quoted the withdrawn bulletin."}
+{"v":1,"ts":"2026-12-21T09:13:05.000Z","run":"20261216-215403-k3f9","kind":"feedback","dataset":"invoice-agent-feedback","case":"20261216-215403-k3f9"}
+```
+
 ## 4. Well-known metric names
 
 Any metric name is allowed. Viewers give these names special treatment
@@ -309,6 +338,9 @@ A reader (Runboard or anything else) MUST:
 
 ## 8. Minimal emitter
 
+(Sections 10 and 11, at the end, describe two files Runboard itself
+writes next to the runs: eval sets and model prices.)
+
 The whole interface in Python, with no dependencies. `emitters/python/runboard.py`
 is the same idea with step timing and eval helpers added.
 
@@ -360,3 +392,50 @@ run.emit("run.end", status="ok")
    solution has its own result states, put them in `outcome` with an
    `outcome_level`.
 7. Validate a sample file against `schema/event.schema.json`.
+
+## 10. Eval sets collected from runs
+
+"Add to eval set" in Runboard appends one line to
+`datasets/<name>.jsonl` inside the runs folder. This file is not a run
+and is not in the event format above. It is the hand-off from the people
+reviewing runs to the solution's own eval: Runboard collects the cases,
+the solution decides how to score them.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | The case id: the id of the run it came from. |
+| `added` | string | When it was added (UTC). |
+| `solution` | string | The run's solution. |
+| `source_run` | string | The run it came from. |
+| `input` | string | What the run was asked. |
+| `expected` | string | What a right answer is, in words. May be absent. |
+| `must_include` | array of strings | Phrases a right answer has to contain. May be empty. |
+| `output` | string | What the run actually answered, for reference. |
+| `rating`, `reason`, `note` | string | The verdict on the run when it was added, if it had one. |
+| `attrs` | object | The run's attributes (user, mode, model...), to reproduce it. |
+
+At least one of `expected` and `must_include` is present. The same run
+can be added more than once; a reader SHOULD let the last line for an
+`id` win.
+
+```json
+{"id":"20261216-215403-k3f9","added":"2026-12-21T09:13:05.000Z","solution":"docs-retrieval","source_run":"20261216-215403-k3f9","input":"What torque for the yaw brake caliper bolts?","expected":"450 N·m, from SB-2025-03","must_include":["450"],"output":"465 N·m [1]","rating":"bad","reason":"wrong value","attrs":{"user":"tech"}}
+```
+
+## 11. Model prices
+
+`prices.json` inside the runs folder maps a model name, or the start of
+one, to dollars per million tokens. Runboard uses it to work out the cost
+of `llm` steps that have token counts but no `cost_usd`. A step's own
+`cost_usd` always wins.
+
+```json
+{
+  "claude-sonnet": { "input": 3.0, "output": 15.0 },
+  "gpt-5-mini": { "input": 0.25, "output": 2.0 }
+}
+```
+
+The numbers above are placeholders, not current prices. A model is
+matched to the longest name it starts with, ignoring case. Models with no
+entry have no cost.

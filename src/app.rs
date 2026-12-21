@@ -2,7 +2,7 @@
 //! either the Live view (timeline, steps, charts, log) or the Evals view
 //! (summary, comparison against a baseline run, case table).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -12,9 +12,11 @@ use egui_extras::{Column, TableBuilder};
 use egui_plot::{Bar, BarChart, GridInput, GridMark, Line, Plot, PlotPoints, Points};
 
 use crate::diff::{self, LineKind};
-use crate::event::{Level, RunType, StepType};
+use crate::event::{Level, Rating, RunType, StepType};
+use crate::feedback::{self, NewCase};
 use crate::host;
 use crate::lab_view::LabView;
+use crate::prices::{self, Price, Prices, StepCost};
 use crate::store::{self, CaseRow, Change, Run, Status, Store};
 use crate::trends::{self, Range, Trends};
 use crate::watcher::{Update, Watcher};
@@ -91,6 +93,32 @@ struct LiveState {
     open_in_lab: Option<usize>,
     /// In those details: compare the steps' inputs instead of their outputs.
     compare_inputs: bool,
+    feedback: FeedbackForm,
+}
+
+/// What is typed into the verdict row and the "add to eval set" form,
+/// for one run at a time.
+#[derive(Default)]
+struct FeedbackForm {
+    /// The run these fields belong to; they are refilled when it changes.
+    run: String,
+    reason: String,
+    note: String,
+    /// The "add to eval set" form is open.
+    adding: bool,
+    dataset: String,
+    input: String,
+    expected: String,
+    must_include: String,
+    /// What the last action said, and whether it was an error.
+    message: Option<(String, bool)>,
+}
+
+/// The price list being edited in its window.
+struct PriceEditor {
+    rows: Vec<(String, Price)>,
+    new_name: String,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +165,11 @@ pub struct RunboardApp {
     follow_latest: bool,
     run_filter: String,
     attention_only: bool,
+    rated_bad_only: bool,
+    /// Dollars per million tokens, per model (prices.json in the folder).
+    prices: Prices,
+    prices_error: Option<String>,
+    price_editor: Option<PriceEditor>,
     tab: Tab,
     trends: TrendState,
     lab: LabView,
@@ -148,6 +181,10 @@ impl RunboardApp {
     pub fn new(cc: &eframe::CreationContext<'_>, folder: PathBuf) -> Self {
         let ctx = cc.egui_ctx.clone();
         let (updates, watcher) = start_watcher(&folder, &ctx);
+        let (prices, prices_error) = match Prices::load(&folder) {
+            Ok(prices) => (prices, None),
+            Err(message) => (Prices::default(), Some(message)),
+        };
         RunboardApp {
             folder,
             store: Store::default(),
@@ -161,6 +198,10 @@ impl RunboardApp {
             follow_latest: true,
             run_filter: String::new(),
             attention_only: false,
+            rated_bad_only: false,
+            prices,
+            prices_error,
+            price_editor: None,
             tab: Tab::Live,
             trends: TrendState { solution: None, range: Range::Week },
             lab: LabView::new(cc.egui_ctx.clone()),
@@ -171,6 +212,7 @@ impl RunboardApp {
                 selected_pair: None,
                 open_in_lab: None,
                 compare_inputs: false,
+                feedback: FeedbackForm::default(),
             },
             evals: EvalState {
                 baseline: None,
@@ -193,6 +235,95 @@ impl RunboardApp {
         self.store = Store::default();
         self.folder_error = None;
         self.selected = None;
+        (self.prices, self.prices_error) = match Prices::load(&self.folder) {
+            Ok(prices) => (prices, None),
+            Err(message) => (Prices::default(), Some(message)),
+        };
+        self.price_editor = None;
+    }
+
+    /// The window for editing model prices.
+    fn price_window(&mut self, ctx: &egui::Context) {
+        let Some(editor) = &mut self.price_editor else { return };
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("Model prices").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(
+            ctx,
+            |ui| {
+                ui.label(
+                    RichText::new(
+                        "Dollars per million tokens. A name also covers every model whose name starts with it, so \
+                         \"claude-sonnet\" prices each version. Steps that report their own cost are left as they are.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.label(
+                    RichText::new(
+                        "Local models cost nothing per call and can stay empty. Give one a hosted model's price to \
+                         see what the same work would cost there.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    egui::Grid::new("price_rows").striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+                        for heading in ["Model or prefix", "Input, $ per 1M", "Output, $ per 1M"] {
+                            ui.label(RichText::new(heading).weak());
+                        }
+                        ui.end_row();
+                        for (name, price) in &mut editor.rows {
+                            ui.label(name.as_str());
+                            for value in [&mut price.input, &mut price.output] {
+                                ui.add(egui::DragValue::new(value).range(0.0..=10_000.0).speed(0.05).max_decimals(3).prefix("$"));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut editor.new_name).hint_text("another model or prefix").desired_width(220.0));
+                    let name = editor.new_name.trim().to_string();
+                    let known = editor.rows.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&name));
+                    if ui.add_enabled(!name.is_empty() && !known, egui::Button::new("Add")).clicked() {
+                        editor.rows.push((name, Price::default()));
+                        editor.new_name.clear();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    save = ui.button("Save").clicked();
+                    ui.label(RichText::new(prices::file(&self.folder).display().to_string()).small().monospace().weak());
+                });
+                if let Some(error) = &editor.error {
+                    ui.label(RichText::new(error).color(BAD));
+                }
+            },
+        );
+        if save {
+            let list = Prices { by_model: editor.rows.iter().cloned().collect() };
+            match list.save(&self.folder) {
+                Ok(()) => {
+                    self.prices = list;
+                    self.prices_error = None;
+                    self.price_editor = None;
+                }
+                Err(e) => editor.error = Some(format!("Could not save: {e}")),
+            }
+        } else if !open {
+            self.price_editor = None;
+        }
+    }
+
+    fn open_price_editor(&mut self) {
+        let mut rows: Vec<(String, Price)> = self.prices.by_model.iter().map(|(name, price)| (name.clone(), *price)).collect();
+        for model in prices::models_seen(self.store.runs.values()) {
+            if !rows.iter().any(|(name, _)| name.eq_ignore_ascii_case(&model)) {
+                rows.push((model, Price::default()));
+            }
+        }
+        self.price_editor = Some(PriceEditor { rows, new_name: String::new(), error: None });
     }
 
     /// Applies everything the watcher has sent since the last frame.
@@ -290,6 +421,9 @@ impl RunboardApp {
         if let Some(error) = &self.folder_error {
             ui.label(RichText::new(error).color(BAD));
         }
+        if let Some(error) = &self.prices_error {
+            ui.label(RichText::new(format!("Model prices could not be read, so none are used. {error}")).color(WARN));
+        }
     }
 
     fn run_list(&mut self, ui: &mut egui::Ui) {
@@ -302,6 +436,8 @@ impl RunboardApp {
         ui.checkbox(&mut self.follow_latest, "Jump to new runs");
         ui.checkbox(&mut self.attention_only, "Only runs needing attention")
             .on_hover_text("Runs that ended in an error, were cancelled, or reported a warn or bad outcome.");
+        ui.checkbox(&mut self.rated_bad_only, "Only runs rated bad")
+            .on_hover_text("Runs a person marked as bad in the Live tab.");
         ui.separator();
 
         let needle = self.run_filter.trim().to_lowercase();
@@ -322,6 +458,10 @@ impl RunboardApp {
                     continue;
                 }
                 if self.attention_only && !run.needs_attention() {
+                    continue;
+                }
+                let rating = run.feedback.as_ref().map(|feedback| feedback.rating);
+                if self.rated_bad_only && rating != Some(Rating::Bad) {
                     continue;
                 }
                 shown += 1;
@@ -352,6 +492,15 @@ impl RunboardApp {
                             let text = RichText::new(result).small();
                             ui.label(if run.needs_attention() { text.color(color) } else { text.weak() });
                             ui.label(RichText::new(format!(" · {}", local_time(run.started))).small().weak());
+                            match rating {
+                                Some(Rating::Bad) => {
+                                    ui.label(RichText::new(" · rated bad").small().color(BAD));
+                                }
+                                Some(Rating::Good) => {
+                                    ui.label(RichText::new(" · rated good").small().color(GOOD));
+                                }
+                                None => {}
+                            }
                         });
                         ui.add_space(3.0);
                     })
@@ -414,7 +563,9 @@ impl RunboardApp {
 
         if self.tab == Tab::Trends {
             ui.separator();
-            trends_view(ui, &self.store, &mut self.trends);
+            if trends_view(ui, &self.store, &mut self.trends, &self.prices) {
+                self.open_price_editor();
+            }
             return;
         }
         if self.tab == Tab::Lab {
@@ -442,14 +593,14 @@ impl RunboardApp {
 
         match self.tab {
             Tab::Live => {
-                live_view(ui, run, &self.store, &mut self.live);
+                live_view(ui, run, &self.store, &mut self.live, &self.folder, &self.prices);
                 // "Open in Lab" was clicked on one of this run's steps.
                 if let Some(step) = self.live.open_in_lab.take().and_then(|index| run.steps.get(index)) {
                     self.lab.open(run, &step.event);
                     self.tab = Tab::Lab;
                 }
             }
-            Tab::Evals => eval_view(ui, run, &self.store, &mut self.evals),
+            Tab::Evals => eval_view(ui, run, &self.store, &mut self.evals, &self.prices),
             Tab::Trends | Tab::Lab => {}
         }
     }
@@ -482,6 +633,7 @@ impl eframe::App for RunboardApp {
             self.ctx.request_repaint_after(Duration::from_millis(250));
         }
 
+        self.price_window(&ui.ctx().clone());
         egui::Panel::top("top_bar").show(ui, |ui| self.top_bar(ui));
         egui::Panel::left("runs")
             .resizable(true)
@@ -636,7 +788,9 @@ fn stat_with_note(ui: &mut egui::Ui, label: &str, value: &str, color: Option<Col
     ui.add_space(18.0);
 }
 
-fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState) {
+/// Returns true when "Model prices" was clicked.
+fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState, prices: &Prices) -> bool {
+    let mut edit_prices = false;
     let mut solutions: Vec<&str> = store.runs.values().map(|run| run.solution.as_str()).collect();
     solutions.sort_unstable();
     solutions.dedup();
@@ -659,10 +813,15 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState) {
         for range in Range::ALL {
             ui.selectable_value(&mut state.range, range, range.label());
         }
+        ui.separator();
+        edit_prices = ui
+            .button("Model prices…")
+            .on_hover_text("What each model costs per million tokens. Used to work out cost for steps that don't report it.")
+            .clicked();
     });
     ui.add_space(6.0);
 
-    let trends = trends::build(store.runs.values(), state.solution.as_deref(), state.range, Local::now());
+    let trends = trends::build(store.runs.values(), state.solution.as_deref(), state.range, Local::now(), prices);
     let summary = &trends.summary;
     // Nothing to compare with if the earlier window was empty.
     let before = trends.previous.as_ref().filter(|previous| previous.runs > 0);
@@ -722,7 +881,43 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState) {
                 None,
                 change_note(summary.tokens_per_run, before.and_then(|b| b.tokens_per_run), true, fmt_count),
             );
+            if summary.cost > 0.0 {
+                stat_with_note(ui, "Cost", &fmt_cost(summary.cost), None, None);
+                stat_with_note(
+                    ui,
+                    "Cost per run",
+                    &summary.cost_per_run().map_or("–".into(), fmt_cost),
+                    None,
+                    change_note(summary.cost_per_run(), before.and_then(|b| b.cost_per_run()), true, fmt_cost),
+                );
+                stat_with_note(
+                    ui,
+                    "Cost per good result",
+                    &summary.cost_per_good_result().map_or("–".into(), fmt_cost),
+                    None,
+                    change_note(summary.cost_per_good_result(), before.and_then(|b| b.cost_per_good_result()), true, fmt_cost),
+                );
+            }
+            let rated = summary.rated_good + summary.rated_bad;
+            if rated > 0 {
+                stat_with_note(
+                    ui,
+                    "Rated bad",
+                    &format!("{} of {rated}", summary.rated_bad),
+                    (summary.rated_bad > 0).then_some(BAD),
+                    Some(RichText::new("of the runs someone rated").small().weak()),
+                );
+            }
         });
+        if summary.cost > 0.0 {
+            ui.label(
+                RichText::new(
+                    "Cost per good result is everything spent in the window, failed runs included, divided by the runs that ended well.",
+                )
+                .small()
+                .weak(),
+            );
+        }
         if before.is_some() {
             ui.label(
                 RichText::new(format!(
@@ -850,7 +1045,7 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState) {
             ui.add_space(10.0);
             ui.label(RichText::new("Model calls").strong());
             egui::Grid::new("trend_model_table").striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
-                for heading in ["Model", "Calls", "Errors", "Median time", "Tokens/sec", "First token", "Tokens"] {
+                for heading in ["Model", "Calls", "Errors", "Median time", "Tokens/sec", "First token", "Tokens", "Cost"] {
                     ui.label(RichText::new(heading).weak());
                 }
                 ui.end_row();
@@ -863,6 +1058,10 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState) {
                     ui.label(model.tokens_per_sec.map_or("–".into(), |v| format!("{v:.1}")));
                     ui.label(model.ttft_ms.map_or("–".into(), fmt_ms));
                     ui.label(fmt_count(model.tokens));
+                    match model.cost {
+                        Some(cost) => ui.label(fmt_cost(cost)),
+                        None => ui.label(RichText::new("no price").weak()),
+                    };
                     ui.end_row();
                 }
             });
@@ -871,6 +1070,23 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState) {
                     .small()
                     .weak(),
             );
+        }
+
+        // --- Why runs were rated bad ------------------------------------
+        if !trends.bad_reasons.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Why runs were rated bad").strong());
+            egui::Grid::new("trend_reason_table").striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
+                for heading in ["Reason", "Runs"] {
+                    ui.label(RichText::new(heading).weak());
+                }
+                ui.end_row();
+                for (reason, count) in &trends.bad_reasons {
+                    ui.label(reason);
+                    ui.label(count.to_string());
+                    ui.end_row();
+                }
+            });
         }
 
         // --- Latest eval per dataset and model ---------------------------
@@ -900,9 +1116,195 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState) {
             });
         }
     });
+    edit_prices
 }
 
-fn live_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut LiveState) {
+/// A cost for display, with a note on where the number comes from.
+fn cost_stat(ui: &mut egui::Ui, cost: prices::RunCost) {
+    let (text, note) = if cost.usd <= 0.0 && cost.unpriced_calls > 0 {
+        (
+            "no price".to_string(),
+            format!(
+                "{} model call(s) have token counts but no price for their model. Set prices under Trends, Model prices.",
+                cost.unpriced_calls
+            ),
+        )
+    } else {
+        let mut note = String::new();
+        if cost.priced_usd > 0.0 {
+            note = format!("{} of this is worked out from token counts and your model prices.", fmt_cost(cost.priced_usd));
+        }
+        if cost.unpriced_calls > 0 {
+            note += &format!(" {} model call(s) have no price and are not included.", cost.unpriced_calls);
+        }
+        (fmt_cost(cost.usd), note.trim().to_string())
+    };
+    let response = ui
+        .vertical(|ui| {
+            ui.label(RichText::new("Cost").small().weak());
+            let value = RichText::new(text).size(18.0);
+            ui.label(if cost.usd <= 0.0 && cost.unpriced_calls > 0 { value.weak() } else { value });
+        })
+        .response;
+    if !note.is_empty() {
+        response.on_hover_text(note);
+    }
+    ui.add_space(18.0);
+}
+
+/// The verdict row under a run's numbers: rate it, say why, and add it to
+/// an eval set. Everything here is written to files straight away.
+fn feedback_row(ui: &mut egui::Ui, run: &Run, store: &Store, form: &mut FeedbackForm, folder: &Path) {
+    if form.run != run.id {
+        let feedback = run.feedback.as_ref();
+        *form = FeedbackForm {
+            run: run.id.clone(),
+            reason: feedback.and_then(|f| f.reason.clone()).unwrap_or_default(),
+            note: feedback.and_then(|f| f.note.clone()).unwrap_or_default(),
+            dataset: format!("{}-feedback", run.solution),
+            input: run.main_input().unwrap_or_default().to_string(),
+            ..FeedbackForm::default()
+        };
+    }
+    let rating = run.feedback.as_ref().map(|feedback| feedback.rating);
+    let mut write: Option<Option<Rating>> = None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Your verdict").weak());
+        let good = egui::Button::new(RichText::new("Good").color(GOOD)).selected(rating == Some(Rating::Good));
+        if ui.add(good).on_hover_text("This run did what it should.").clicked() {
+            write = Some(Some(Rating::Good));
+        }
+        let bad = egui::Button::new(RichText::new("Bad").color(BAD)).selected(rating == Some(Rating::Bad));
+        if ui.add(bad).on_hover_text("This run got it wrong.").clicked() {
+            write = Some(Some(Rating::Bad));
+        }
+        ui.add(egui::TextEdit::singleline(&mut form.reason).hint_text("reason, in a few words").desired_width(170.0))
+            .on_hover_text("A short name for what was wrong, such as \"wrong value\". Runs are grouped by it in Trends, so reuse the same words.");
+        // Reasons already used, so the same thing gets the same name.
+        let mut used: Vec<&str> =
+            store.runs.values().filter_map(|other| other.feedback.as_ref()?.reason.as_deref()).collect();
+        used.sort_unstable();
+        used.dedup();
+        if !used.is_empty() {
+            ui.menu_button("Used before", |ui| {
+                for reason in used {
+                    if ui.button(reason).clicked() {
+                        form.reason = reason.to_string();
+                        ui.close();
+                    }
+                }
+            });
+        }
+        ui.add(egui::TextEdit::singleline(&mut form.note).hint_text("note (optional)").desired_width(260.0));
+        if let Some(current) = rating {
+            let saved = run.feedback.as_ref();
+            let changed = saved.and_then(|f| f.reason.as_deref()).unwrap_or_default() != form.reason.trim()
+                || saved.and_then(|f| f.note.as_deref()).unwrap_or_default() != form.note.trim();
+            if ui.add_enabled(changed, egui::Button::new("Save")).clicked() {
+                write = Some(Some(current));
+            }
+            if ui.small_button("Clear").on_hover_text("Withdraw the rating.").clicked() {
+                write = Some(None);
+            }
+        }
+        ui.separator();
+        if ui
+            .selectable_label(form.adding, "Add to eval set…")
+            .on_hover_text("Keep this run as a test case: what was asked, and what a right answer is.")
+            .clicked()
+        {
+            form.adding = !form.adding;
+            form.message = None;
+            // A run rated good is its own right answer; start from it.
+            if form.adding && form.expected.is_empty() && rating == Some(Rating::Good) {
+                form.expected = run.main_output().unwrap_or_default().to_string();
+            }
+        }
+        for (dataset, _) in &run.promoted {
+            ui.label(RichText::new(format!("in eval set {dataset}")).small().color(GOOD));
+        }
+    });
+
+    if let Some(rating) = write {
+        form.message = match feedback::rate(folder, &run.id, rating, &form.reason, &form.note) {
+            Ok(()) => None,
+            Err(e) => Some((format!("Could not save the rating: {e}"), true)),
+        };
+        if rating.is_none() {
+            form.reason.clear();
+            form.note.clear();
+        }
+    }
+
+    if form.adding {
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label("Eval set");
+                ui.add(egui::TextEdit::singleline(&mut form.dataset).desired_width(220.0));
+                let existing = feedback::list_datasets(folder);
+                if !existing.is_empty() {
+                    ui.menu_button("Existing", |ui| {
+                        for (name, cases) in existing {
+                            if ui.button(format!("{name} ({cases})")).clicked() {
+                                form.dataset = name;
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                ui.label(
+                    RichText::new(format!("saved in {}", feedback::datasets_folder(folder).display())).small().weak(),
+                );
+            });
+            let row_width = ui.available_width();
+            ui.label(RichText::new("What was asked").small().weak());
+            ui.add(egui::TextEdit::multiline(&mut form.input).desired_rows(2).desired_width(row_width));
+            if let Some(output) = run.main_output() {
+                ui.label(RichText::new("What this run answered").small().weak());
+                ui.label(RichText::new(one_line(output, 260)).weak());
+            }
+            ui.columns(2, |columns| {
+                columns[0].label(RichText::new("The right answer, in words").small().weak());
+                columns[0].add(egui::TextEdit::multiline(&mut form.expected).desired_rows(3).desired_width(f32::INFINITY));
+                columns[1].label(RichText::new("Phrases a right answer must include, one per line").small().weak());
+                columns[1].add(
+                    egui::TextEdit::multiline(&mut form.must_include)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("450 N·m\nSB-2025-03"),
+                );
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Add to eval set").clicked() {
+                    let case = NewCase {
+                        dataset: &form.dataset,
+                        input: &form.input,
+                        expected: &form.expected,
+                        must_include: &form.must_include,
+                    };
+                    form.message = Some(match feedback::promote(folder, run, &case) {
+                        Ok(path) => {
+                            form.adding = false;
+                            (format!("Added to {}", path.display()), false)
+                        }
+                        Err(e) => (e.to_string(), true),
+                    });
+                }
+                if ui.button("Cancel").clicked() {
+                    form.adding = false;
+                }
+                ui.label(RichText::new("Fill in at least one of the two boxes above.").small().weak());
+            });
+        });
+    }
+    if let Some((message, is_error)) = &form.message {
+        ui.label(RichText::new(message).small().color(if *is_error { BAD } else { GOOD }));
+    }
+}
+
+fn live_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut LiveState, folder: &Path, prices: &Prices) {
     let now = Utc::now();
     let elapsed = run.elapsed_s(now);
 
@@ -913,9 +1315,12 @@ fn live_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut LiveState)
         stat(ui, "Errors", &errors.to_string(), (errors > 0).then_some(BAD));
         stat(ui, "Tokens in", &fmt_count(run.totals.input_tokens), None);
         stat(ui, "Tokens out", &fmt_count(run.totals.output_tokens), None);
-        stat(ui, "Cost", &fmt_cost(run.totals.cost_usd), None);
+        cost_stat(ui, prices::run_cost(run, prices));
         stat(ui, "Started", &local_time(run.started), None);
     });
+    if run.ended.is_some() || run.abandoned {
+        feedback_row(ui, run, store, &mut state.feedback, folder);
+    }
     ui.add_space(4.0);
 
     timeline(ui, run, state, elapsed);
@@ -951,7 +1356,7 @@ fn live_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut LiveState)
     ui.separator();
 
     match state.section {
-        LiveSection::Steps => steps_section(ui, run, state),
+        LiveSection::Steps => steps_section(ui, run, state, prices),
         LiveSection::Charts => charts_section(ui, run),
         LiveSection::Log => log_section(ui, run),
         LiveSection::Compare => compare_section(ui, run, store, state),
@@ -1433,7 +1838,7 @@ fn timeline(ui: &mut egui::Ui, run: &Run, state: &mut LiveState, elapsed: f64) {
     }
 }
 
-fn steps_section(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
+fn steps_section(ui: &mut egui::Ui, run: &Run, state: &mut LiveState, prices: &Prices) {
     if run.steps.is_empty() {
         ui.label(RichText::new("No finished steps yet.").weak());
         return;
@@ -1465,6 +1870,16 @@ fn steps_section(ui: &mut egui::Ui, run: &Run, state: &mut LiveState) {
                     }
                     for (name, value) in &step.event.metrics {
                         ui.label(RichText::new(format!("{name}: {}", fmt_number(*value))).weak());
+                    }
+                    match prices::step_cost(step, run, prices) {
+                        StepCost::Priced(usd) => {
+                            ui.label(RichText::new(format!("cost: {}", fmt_cost(usd))).weak())
+                                .on_hover_text("Worked out from the token counts and your model prices.");
+                        }
+                        StepCost::Unpriced => {
+                            ui.label(RichText::new("cost: no price for this model").weak());
+                        }
+                        StepCost::Reported(_) | StepCost::Nothing => {}
                     }
                 });
                 if let Some(error) = &step.event.error {
@@ -1642,7 +2057,7 @@ fn log_section(ui: &mut egui::Ui, run: &Run) {
 // Evals view
 // ---------------------------------------------------------------------------
 
-fn eval_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut EvalState) {
+fn eval_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut EvalState, prices: &Prices) {
     if run.cases.is_empty() {
         ui.label(RichText::new("This run has no eval cases.").weak());
         return;
@@ -1717,11 +2132,13 @@ fn eval_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut EvalState)
                 false,
             );
         }
+        // What the run reported, plus what the price list adds for its model calls.
+        let cost = prices::run_cost(run, prices).usd;
         delta_stat(
             ui,
             "Cost",
-            &fmt_cost(summary.cost_usd),
-            base_summary.map(|b| summary.cost_usd - b.cost_usd),
+            &fmt_cost(cost),
+            baseline.map(|base| cost - prices::run_cost(base, prices).usd),
             " $",
             false,
         );

@@ -33,6 +33,47 @@ of any metric the run emitted, and its log.
   input and output.
 - Charts, Log and Compare are tabs under the timeline.
 - A step still running shows as in progress, with its elapsed time.
+- Cost is shown per run and per model step, once it is known (see
+  [Cost](#cost-what-the-runs-cost)).
+
+### Feedback: rate a run, and keep the bad ones as test cases
+
+Once a run has ended, a row above its timeline takes your verdict.
+
+- **Good** or **Bad** rates the run. With Bad, give a short reason
+  ("wrong value", "missed the newer bulletin"); "Used before" offers the
+  reasons already in use, so the same problem keeps the same name. A longer
+  note is optional. **Clear** withdraws the rating.
+- The run list marks rated runs, and "Only runs rated bad" shows just those.
+- **Add to eval set…** turns the run into a test case: what it was asked,
+  what a right answer is, and any phrases a right answer must contain. The
+  case is appended to `datasets/<name>.jsonl` in the runs folder. Runboard
+  collects the cases; your solution's own eval reads that file and decides
+  how to score them (format in [SPEC.md](SPEC.md), section 10).
+- Trends shows how many rated runs were rated bad, and a table of the
+  reasons, most common first.
+
+The rating is one more line in the run's own file, so it travels with the
+run. An application can write the same line when its own user clicks a
+thumbs-down: `runboard.feedback(run_id, "bad", reason="wrong value")` in
+the Python emitter.
+
+### Cost: what the runs cost
+
+A step that reports `cost_usd` is taken at its word. For the rest, Runboard
+works the cost out from token counts and a price list.
+
+- **Model prices…** on the Trends tab edits the list: dollars per million
+  input and output tokens, per model name. A name also covers every model
+  that starts with it. It is saved as `prices.json` in the runs folder.
+- Local models cost nothing per call and can stay unpriced. Giving one a
+  hosted model's price shows what the same work would cost there.
+- Trends shows total cost, cost per run, and **cost per good result**: all
+  the money spent in the window, failed runs included, divided by the runs
+  that ended well. That is the number to quote when someone asks what an
+  answer costs.
+- Runboard ships no prices. They change, so enter the ones on your
+  provider's price page.
 
 ### Compare: two runs side by side
 
@@ -83,7 +124,9 @@ long they took, tokens per run, and eval pass rate over time.
 - Eval runs are left out of the run counts and shown in their own chart and
   table, one row per dataset and model.
 - "Model calls" lists every model step in the window by model: how many,
-  errors, median time, and speed where the step reported it.
+  errors, median time, speed where the step reported it, and cost.
+- Cost, cost per run, cost per good result, and the share of rated runs
+  that were rated bad sit with the other readouts.
 
 ### Lab: run a model call again, with changes
 
@@ -117,7 +160,8 @@ The left panel lists runs, newest first.
   its own outcome (`COMPLETED`, `QUARANTINED`); an amber one ran fine but
   wants a person to look.
 - "Only runs needing attention" hides the green ones, and the filter box
-  matches outcomes too.
+  matches outcomes too. "Only runs rated bad" shows the ones a person
+  marked down.
 - A run whose program died without ending it shows as "abandoned".
 - "Jump to new runs" selects each new run as it starts.
 - "Open folder…" switches to another folder of run files. `RUNBOARD_DIR`
@@ -171,11 +215,18 @@ an app. You need [Rust](https://rustup.rs) and Apple's command line tools
 
     bash scripts/bundle-macos.sh             # builds target/release/bundle/Runboard.app
     bash scripts/bundle-macos.sh --install   # also copies it into /Applications
+    bash scripts/bundle-macos.sh --release   # also signs, notarizes and packs it as Runboard-<version>.dmg
 
 The result is a normal macOS app with its own icon: open it from Launchpad
 or Spotlight, keep it in the Dock, or drag it to the Desktop. Run the script
 again after changing the code to rebuild it. The icon lives in `assets/`
 (`icon.png` is the 1024-pixel master, `icon.icns` is what macOS uses).
+
+`--release` is how the [download](#download) is made, and is only for
+whoever publishes it: it needs an Apple Developer ID certificate and a
+separate signing script that is not part of this repository
+(`bash scripts/bundle-macos.sh --help` says where it is looked for). The
+version in the file name comes from `Cargo.toml`.
 
 An app opened from Finder does not see `RUNBOARD_DIR` from your shell; it
 watches `~/.runboard/runs`, and "Open folder…" switches to another one.
@@ -248,6 +299,8 @@ walks through adding it to a program.
 | `src/event.rs` | Parses one line into a typed event. |
 | `src/store.rs` | Builds runs from events; eval summary and comparison. |
 | `src/trends.rs` | Roll-ups across runs for the Trends tab. |
+| `src/feedback.rs` | Writing a rating into a run's file, and adding a run to an eval set. |
+| `src/prices.rs` | The model price list and working out what a step and a run cost. |
 | `src/diff.rs` | Comparing text, JSON fields and the steps of two runs. |
 | `src/lab.rs` | The Lab's work: building a request from a step, calling the model, saving the attempt. |
 | `src/lab_view.rs` | The Lab tab's screen. |

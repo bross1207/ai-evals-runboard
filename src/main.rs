@@ -4,9 +4,11 @@
 mod app;
 mod diff;
 mod event;
+mod feedback;
 mod host;
 mod lab;
 mod lab_view;
+mod prices;
 mod store;
 mod trends;
 mod watcher;

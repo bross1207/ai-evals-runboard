@@ -3011,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "runboard"
-version = "0.57.1"
+version = "0.58.0"
 dependencies = [
  "chrono",
  "dirs",

@@ -49,6 +49,8 @@ pub enum Body {
         message: String,
     },
     EvalCase(CaseEvent),
+    /// A person's verdict on the run (SPEC.md §3.9).
+    Feedback(FeedbackEvent),
     /// A kind this version doesn't know. Kept so callers can count them.
     Unknown(String),
 }
@@ -127,8 +129,38 @@ pub struct CaseEvent {
     pub metrics: BTreeMap<String, f64>,
 }
 
-/// The JSON shape of a line. Every kind-specific field is optional here;
-/// `parse_line` decides what each kind needs.
+/// What a person thought of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Rating {
+    Good,
+    Bad,
+}
+
+impl Rating {
+    pub fn label(self) -> &'static str {
+        match self {
+            Rating::Good => "good",
+            Rating::Bad => "bad",
+        }
+    }
+}
+
+/// Longest feedback reason kept: it is used as a group name.
+pub const MAX_REASON_CHARS: usize = 80;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeedbackEvent {
+    /// None withdraws an earlier rating.
+    pub rating: Option<Rating>,
+    /// A short name for what was wrong (or right): "wrong value".
+    pub reason: Option<String>,
+    pub note: Option<String>,
+    /// Set when this run was added to an eval set: the set's name and the
+    /// case id it got there.
+    pub dataset: Option<String>,
+    pub case: Option<String>,
+}
+
 /// The whole request of a model call (SPEC.md §3.3), kept so the call can
 /// be run again.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -254,6 +286,18 @@ struct Raw {
     tags: Vec<String>,
     #[serde(default)]
     failures: Vec<Value>,
+    rating: Option<String>,
+    reason: Option<String>,
+    note: Option<String>,
+    dataset: Option<String>,
+}
+
+/// The JSON shape of a line is `Raw` above. Every kind-specific field is
+/// optional there; `parse_line` decides what each kind needs.
+fn one_short_line(text: Option<String>, max: usize) -> Option<String> {
+    text.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(max).collect())
 }
 
 /// Parses one line. `Err` means the line should be skipped and counted.
@@ -352,6 +396,18 @@ pub fn parse_line(line: &str) -> Result<Event, String> {
                 metrics,
             })
         }
+        "feedback" => Body::Feedback(FeedbackEvent {
+            rating: match raw.rating.as_deref() {
+                Some("good") => Some(Rating::Good),
+                Some("bad") => Some(Rating::Bad),
+                Some("none") | None => None,
+                Some(other) => return Err(format!("feedback with unknown rating {other:?}")),
+            },
+            reason: one_short_line(raw.reason, MAX_REASON_CHARS),
+            note: raw.note.map(|note| note.trim().to_string()).filter(|note| !note.is_empty()),
+            dataset: one_short_line(raw.dataset, 80),
+            case: raw.case,
+        }),
         "prompt" => Body::Prompt {
             id: raw.id.ok_or("prompt without id")?,
             text: raw.text.unwrap_or_default(),

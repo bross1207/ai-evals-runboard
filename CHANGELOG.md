@@ -1,5 +1,41 @@
 # Changelog
 
+## 2026-12-21: feedback on runs, eval sets from runs, and cost
+
+### Added
+
+- **Feedback.** A finished run can be rated Good or Bad, with a short
+  reason and an optional note. The rating is appended to the run's own
+  file as a new `feedback` event. The run list marks rated runs and has an
+  "Only runs rated bad" filter. Trends shows how many rated runs were
+  rated bad and a table of the reasons.
+- **Add to eval set.** A run can be saved as a test case (input, expected
+  answer, phrases the answer must include) in `datasets/<name>.jsonl`
+  inside the runs folder, for the solution's own eval to read.
+- **Cost.** `prices.json` in the runs folder holds dollars per million
+  tokens per model name or prefix, edited with "Model prices…" on the
+  Trends tab. Steps with tokens but no `cost_usd` are priced from it.
+  Trends shows cost, cost per run and cost per good result, and a Cost
+  column per model; Live shows cost per run and per step.
+- Python emitter: `runboard.feedback(run_id, rating, reason=None,
+  note=None)`, for an application whose own users rate answers.
+- SPEC.md: section 3.9 (`feedback`), section 10 (eval sets), section 11
+  (model prices). The JSON Schema covers `feedback`.
+
+### Notes
+
+- No change to `v`: `feedback` is a new optional event kind, which older
+  readers skip.
+- A `feedback` line is not counted as activity: it does not make an
+  abandoned run look alive or stretch a run's duration.
+- Solutions with a vendored copy of the Python emitter only need the new
+  copy if they want `runboard.feedback`.
+- Runboard ships no prices; the list starts empty.
+- Checked on Linux with simulated clicks: rating, the bad-only filter,
+  adding to an eval set, and the cost figures. Typing into the reason,
+  note and price fields could not be simulated and was not exercised;
+  nothing was run on macOS.
+
 ## 2026-12-20: download for macOS
 
 ### Added
@@ -10,11 +46,21 @@
 - The version from `Cargo.toml` is shown in the top right corner of the
   window. Clicking it opens the releases page on GitHub.
 
+- `scripts/bundle-macos.sh --release`: after building, signs the app with
+  a Developer ID, packs it as `Runboard-<version>.dmg`, and has Apple
+  notarize it, in one command. It can be combined with `--install`, and
+  `--help` lists the options.
+
 ### Notes
 
-- The disk image is built with the separate `~/dev/app_signing/sign-app.sh`
-  script, not by anything in this repository. Each new version has to be
-  signed and notarized again and attached to a new release.
+- `--release` hands the signing to the separate
+  `~/dev/app_signing/sign-app.sh` script (`SIGN_APP` points it elsewhere),
+  so no certificate details live in this repository. Without that script
+  and a Developer ID certificate, `--release` stops with a message before
+  building; the plain build and `--install` work as before.
+- Each new version has to be signed and notarized again and attached to a
+  new release.
+- `--release` was checked with stand-ins for Apple's tools, not on a Mac.
 - The download link only works once a release with the `.dmg` attached is
   published.
 
