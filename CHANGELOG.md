@@ -25,6 +25,8 @@
 - README: sections and screenshots for feedback and cost. All the
   screenshots were taken again, so every one shows the current window
   (the "Only runs rated bad" filter, the feedback row, the version label).
+- The Model prices window opens in the middle of the app, larger, with
+  text three points bigger than elsewhere.
 - `examples/make_history.py` also writes ratings on some runs and a
   `prices.json` with made-up prices, so Trends has feedback and cost to
   show. An existing `prices.json` is left alone.

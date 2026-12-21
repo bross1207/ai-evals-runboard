@@ -244,18 +244,37 @@ impl RunboardApp {
 
     /// The window for editing model prices.
     fn price_window(&mut self, ctx: &egui::Context) {
+        /// How much bigger the text in this window is than elsewhere.
+        const PRICE_WINDOW_EXTRA_PT: f32 = 3.0;
         let Some(editor) = &mut self.price_editor else { return };
         let mut open = true;
         let mut save = false;
-        egui::Window::new("Model prices").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(
+        // Opens in the middle of the window, large enough to read from a
+        // normal sitting distance, with text a few points bigger than the
+        // rest of the app.
+        let middle = ctx.content_rect().center();
+        egui::Window::new(RichText::new("Model prices").size(22.0))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(middle)
+            .default_size([680.0, 440.0])
+            .min_width(520.0)
+            .show(
             ctx,
             |ui| {
+                for font in ui.style_mut().text_styles.values_mut() {
+                    font.size += PRICE_WINDOW_EXTRA_PT;
+                }
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+                ui.spacing_mut().interact_size.y = 26.0;
                 ui.label(
                     RichText::new(
                         "Dollars per million tokens. A name also covers every model whose name starts with it, so \
                          \"claude-sonnet\" prices each version. Steps that report their own cost are left as they are.",
                     )
-                    .small()
                     .weak(),
                 );
                 ui.label(
@@ -263,12 +282,11 @@ impl RunboardApp {
                         "Local models cost nothing per call and can stay empty. Give one a hosted model's price to \
                          see what the same work would cost there.",
                     )
-                    .small()
                     .weak(),
                 );
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    egui::Grid::new("price_rows").striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    egui::Grid::new("price_rows").striped(true).spacing([28.0, 8.0]).min_col_width(130.0).show(ui, |ui| {
                         for heading in ["Model or prefix", "Input, $ per 1M", "Output, $ per 1M"] {
                             ui.label(RichText::new(heading).weak());
                         }
@@ -283,7 +301,7 @@ impl RunboardApp {
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut editor.new_name).hint_text("another model or prefix").desired_width(220.0));
+                    ui.add(egui::TextEdit::singleline(&mut editor.new_name).hint_text("another model or prefix").desired_width(300.0));
                     let name = editor.new_name.trim().to_string();
                     let known = editor.rows.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&name));
                     if ui.add_enabled(!name.is_empty() && !known, egui::Button::new("Add")).clicked() {
@@ -294,7 +312,7 @@ impl RunboardApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     save = ui.button("Save").clicked();
-                    ui.label(RichText::new(prices::file(&self.folder).display().to_string()).small().monospace().weak());
+                    ui.label(RichText::new(prices::file(&self.folder).display().to_string()).monospace().weak());
                 });
                 if let Some(error) = &editor.error {
                     ui.label(RichText::new(error).color(BAD));
