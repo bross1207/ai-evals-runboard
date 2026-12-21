@@ -187,8 +187,15 @@ for n in range(24):
     w.emit(start, "run.start", run_type="agent", solution="coding-agent", title=f"Task {n + 1}", attrs={"model": "qwen3.8:27b"})
     seconds = rng.uniform(40, 400)
     t = start + timedelta(seconds=seconds)
+    # An agent resends its growing conversation every turn, so most of what
+    # it sends is read from the prompt cache. input_tokens is only the part
+    # charged at the normal rate.
+    sent, out = rng.randrange(8000, 40000), rng.randrange(500, 4000)
+    from_cache = round(sent * reviewer.uniform(0.55, 0.85))
+    newly_cached = round((sent - from_cache) * reviewer.uniform(0.3, 0.6))
     w.emit(t, "step", name="turn", step_type="llm", duration_ms=round(seconds * 1000), status="ok",
-           metrics={"input_tokens": rng.randrange(8000, 40000), "output_tokens": rng.randrange(500, 4000)})
+           metrics={"input_tokens": sent - from_cache - newly_cached, "output_tokens": out,
+                    "cache_read_tokens": from_cache, "cache_write_tokens": newly_cached})
     w.emit(t, "run.end", status="ok" if rng.random() > 0.15 else "error")
     w.save()
 
@@ -196,7 +203,7 @@ for n in range(24):
 prices = folder / "prices.json"
 if not prices.exists():
     prices.write_text(json.dumps({
-        "qwen3.8:27b": {"input": 0.40, "output": 1.20},
+        "qwen3.8:27b": {"input": 0.40, "output": 1.20, "cache_read": 0.04, "cache_write": 0.50},
         "qwen2.5-coder:32b": {"input": 0.90, "output": 0.90},
     }, indent=2) + "\n", encoding="utf-8")
 

@@ -64,23 +64,116 @@ the Python emitter.
 
 ### Cost: what the runs cost
 
-![The Model prices window: input and output price per million tokens for each model](assets/model-prices.png)
+![The Model prices window: prices per million tokens for each model, with the explanation of how cost is worked out opened](assets/model-prices.png)
 
-A step that reports `cost_usd` is taken at its word. For the rest, Runboard
-works the cost out from token counts and a price list. The totals are on
-the [Trends](#trends-all-runs-over-time) tab.
+Runboard shows a dollar figure per step, per run and across runs. Every
+figure comes from the rules in this section and nothing else, so you can
+check any of them by hand. The same rules are in the app, under **How cost
+is worked out** in the Model prices window.
 
-- **Model prices…** on the Trends tab edits the list: dollars per million
-  input and output tokens, per model name. A name also covers every model
-  that starts with it. It is saved as `prices.json` in the runs folder.
+**Where a step's cost comes from**
+
+1. If the step reports `cost_usd`, that number is used as is. The price
+   list is not consulted.
+2. Otherwise, if it is a model step with token counts, its model is looked
+   up in the price list: the row with exactly that name, or else the
+   longest row name the model's name starts with (so one `claude-sonnet`
+   row covers every Sonnet version). Case is ignored. The model is the
+   step's own `model`, or the run's `model` attribute if the step has none.
+3. With a row found, the cost is:
+
+   ```
+   cost = ( input_tokens          × Input
+          + output_tokens         × Output
+          + cache_read_tokens     × Cache read
+          + 5-minute cache writes × Cache write
+          + cache_write_1h_tokens × Cache write, 1 h ) ÷ 1,000,000
+
+   5-minute cache writes = cache_write_tokens − cache_write_1h_tokens
+   ```
+
+4. With no row, the step has no cost. It is counted as "no price", shown
+   that way, and left out of every total, which says how many calls were
+   left out.
+
+**What the token counts mean**
+
+| Count | Meaning |
+|---|---|
+| `input_tokens` | Tokens sent and charged at the normal input rate. Tokens read from or written to a prompt cache are not in this number. |
+| `output_tokens` | Tokens the model wrote, reasoning included. |
+| `cache_read_tokens` | Tokens sent that the provider read from its prompt cache. |
+| `cache_write_tokens` | Tokens sent that the provider stored in its prompt cache. |
+| `cache_write_1h_tokens` | The part of `cache_write_tokens` stored with a one-hour lifetime. |
+
+Each token is in exactly one of the three input counts, so nothing is
+charged twice. "Tokens in" on screen is all three added up: everything
+that was sent.
+
+Providers count differently, and the Python emitter's `usage_from` evens
+that out. Anthropic already reports the three input counts separately.
+OpenAI-style responses include cached tokens in the prompt total, so
+`usage_from` takes them off it. If you record counts yourself, follow the
+table.
+
+**When a cache price is missing**
+
+A row needs Input and Output. The three cache prices are optional. If a
+step used cached tokens and its row has no price for them, they are charged
+at a fallback price: one-hour writes at the Cache write price, and
+otherwise at the Input price. The figure is then an estimate, usually too
+high, and is marked: `≈` in front of it, "about" on the step, and a line on
+Trends saying how many calls are affected. Fill in the cache prices and the
+mark goes away.
+
+**Totals**
+
+- A run's cost is the sum of its steps' costs, plus any `cost_usd` its eval
+  cases reported.
+- Trends adds up the runs in the window. **Cost per run** divides by the
+  number of runs. **Cost per good result** divides everything spent,
+  failed runs included, by the runs that ended well: the number to quote
+  when someone asks what an answer costs.
+- **Input from cache** is `cache_read_tokens` as a share of everything
+  sent.
+
+**Where the figure can differ from your bill**
+
+Runboard's cost is a calculation from token counts and the prices you
+entered. It is not read from a provider's invoice. These are the known
+ways it can be off:
+
+| Limit | Effect | What to do |
+|---|---|---|
+| Batch discounts are not applied. | Too high for batch calls. | Report `cost_usd` from your program. |
+| Higher prices for long prompts are not applied. | Too low above the provider's threshold. | Report `cost_usd`. |
+| Surcharges for a region or a faster service tier are not applied. | Too low. | Enter the surcharged prices in the row, or report `cost_usd`. |
+| Per-request fees (web search and other provider-run tools) are not counted. | Too low. | Report `cost_usd`. |
+| A cache price is not set for a model that used caching. | Marked `≈`; usually too high, since cache reads are charged as input. | Fill in the cache prices. |
+| A model has no row. | Its calls are left out, and the screen says how many. | Add the row. |
+| OpenAI-style cache writes are not read by `usage_from`. Cache reads are. | Too low, only if your model charges extra for cache writes. | Pass `cache_write_tokens` with `set_usage`. |
+| Runs recorded before prompt-cache support (emitter `python/2` or older) through an OpenAI-style API with caching on have cached tokens inside `input_tokens`. | Too high for those old runs. | Nothing to fix in the files; read those figures as upper bounds. |
+| Prices are entered by hand and applied to every run when shown. | Wrong if a price is stale; old runs are re-priced at today's list, not the price in force when they ran. | Update the list when the provider changes prices. |
+| Token counts are whatever the program recorded. | A step with no token counts has no cost. | Record usage on every model step (`usage_from`). |
+
+Anything else is the formula above and nothing more. The cache handling
+was checked with usage blocks in the shapes Anthropic and OpenAI document,
+not against live calls, so compare a few runs with your provider's usage
+page before relying on the totals.
+
+**The price list**
+
+- **Model prices…** on the Trends tab edits it. Prices are dollars per
+  million tokens. Every model seen in your runs is listed, ready for its
+  prices.
+- It is saved as `prices.json` in the runs folder, so each runs folder has
+  its own.
+- Runboard ships no prices and never fetches any. Enter the ones on your
+  provider's price page, and update them when they change.
+- Costs are worked out when shown, not stored. Changing a price changes the
+  figures for old runs too.
 - Local models cost nothing per call and can stay unpriced. Giving one a
-  hosted model's price shows what the same work would cost there.
-- Trends shows total cost, cost per run, and **cost per good result**: all
-  the money spent in the window, failed runs included, divided by the runs
-  that ended well. That is the number to quote when someone asks what an
-  answer costs.
-- Runboard ships no prices. They change, so enter the ones on your
-  provider's price page.
+  hosted model's prices shows what the same work would cost there.
 
 ### Compare: two runs side by side
 
@@ -119,7 +212,7 @@ from the `failures` a case reports (see [SPEC.md](SPEC.md)), or its error.
 
 ### Trends: all runs over time
 
-![The Trends tab: readouts including cost and rated bad, runs per day by result, run time, tokens per run, eval pass rate, model calls with cost, and why runs were rated bad](assets/runboard.png)
+![The Trends tab: readouts including input from cache, cost and rated bad, runs per day by result, run time, tokens per run, eval pass rate, model calls with cost, and why runs were rated bad](assets/runboard.png)
 
 All runs together, per hour or per day: how many, how they came out, how
 long they took, tokens per run, and eval pass rate over time.
@@ -132,8 +225,9 @@ long they took, tokens per run, and eval pass rate over time.
   table, one row per dataset and model.
 - "Model calls" lists every model step in the window by model: how many,
   errors, median time, speed where the step reported it, and cost.
-- Cost, cost per run, cost per good result, and the share of rated runs
-  that were rated bad sit with the other readouts.
+- Cost, cost per run, cost per good result, the share of input read from a
+  prompt cache, and the share of rated runs that were rated bad sit with
+  the other readouts.
 
 ### Lab: run a model call again, with changes
 
@@ -208,7 +302,7 @@ To see the Trends tab with two weeks of made-up history:
 
 Some of those runs carry a reviewer's rating, and the folder gets a
 `prices.json` with made-up prices, so the feedback and cost figures have
-something to show.
+something to show. The coding-agent runs in it use a prompt cache.
 
 To watch a run arrive live, start `cargo run` in one terminal and in another:
 

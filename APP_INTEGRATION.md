@@ -145,6 +145,22 @@ generation speed. For anything else, set the numbers yourself:
 step.set_usage(input_tokens=812, output_tokens=164, cost_usd=0.0031)
 ```
 
+With prompt caching, `usage_from` also records the tokens read from and
+written to the cache, and makes `input_tokens` the part charged at the
+normal rate whichever way the provider counts. That is what lets Runboard
+work out the right cost from your price list; the README's Cost section
+has the exact rules. Setting the numbers yourself:
+
+```python
+step.set_usage(input_tokens=21, output_tokens=393,
+               cache_read_tokens=188086, cache_write_tokens=500, cache_write_1h_tokens=200)
+```
+
+If the call is billed in a way a price list can't express (a batch
+discount, a long-prompt or regional surcharge, per-request tool fees),
+work the cost out yourself and pass `cost_usd`. Runboard then uses your
+number as is.
+
 When you stream the reply, mark the first chunk and the step records time
 to first token and tokens per second:
 
@@ -181,7 +197,10 @@ formatting in Runboard:
 
 | Name | Meaning |
 |---|---|
-| `input_tokens` | tokens sent to the model |
+| `input_tokens` | tokens sent to the model at its normal input rate (not counting cached ones) |
+| `cache_read_tokens` | tokens sent that were read from the provider's prompt cache |
+| `cache_write_tokens` | tokens sent that were stored in the provider's prompt cache |
+| `cache_write_1h_tokens` | the part of `cache_write_tokens` stored for one hour |
 | `output_tokens` | tokens the model generated |
 | `cost_usd` | cost of the call |
 | `ttft_ms` | time to first token |

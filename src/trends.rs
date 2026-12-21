@@ -87,8 +87,15 @@ pub struct Bucket {
     /// Seconds, for finished runs.
     pub durations: Vec<f64>,
     pub tokens: f64,
+    /// Everything sent to models, and the part of it read from a cache.
+    pub input_tokens: f64,
+    pub cache_read_tokens: f64,
     /// Dollars: what runs reported plus what the price list adds.
     pub cost: f64,
+    /// Model calls with no price, and ones whose cached tokens were
+    /// charged at a fallback rate.
+    pub unpriced_calls: usize,
+    pub assumed_calls: usize,
     /// Finished runs with a good result.
     pub good: usize,
     /// Runs a person rated.
@@ -168,7 +175,7 @@ fn tally_models(run: &Run, prices: &Prices, tally: &mut BTreeMap<String, ModelTa
         if let Some(usd) = prices::step_cost(step, run, prices).usd() {
             *entry.cost.get_or_insert(0.0) += usd;
         }
-        entry.tokens += metric("input_tokens").unwrap_or(0.0) + metric("output_tokens").unwrap_or(0.0);
+        entry.tokens += prices::Usage::of(&step.event.metrics).total();
         if step.event.ok {
             entry.durations.push(step.event.duration_ms);
             entry.speeds.extend(metric("tokens_per_sec"));
@@ -189,7 +196,11 @@ pub struct Summary {
     pub median_s: Option<f64>,
     pub p95_s: Option<f64>,
     pub tokens_per_run: Option<f64>,
+    pub input_tokens: f64,
+    pub cache_read_tokens: f64,
     pub cost: f64,
+    pub unpriced_calls: usize,
+    pub assumed_calls: usize,
     /// Finished runs with a good result.
     pub good: usize,
     pub rated_good: usize,
@@ -197,6 +208,12 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// Share of everything sent to models that was read from a cache.
+    /// None when nothing was.
+    pub fn cache_read_share(&self) -> Option<f64> {
+        (self.cache_read_tokens > 0.0 && self.input_tokens > 0.0).then(|| self.cache_read_tokens / self.input_tokens)
+    }
+
     pub fn cost_per_run(&self) -> Option<f64> {
         (self.runs > 0 && self.cost > 0.0).then(|| self.cost / self.runs as f64)
     }
@@ -386,14 +403,19 @@ pub const NO_REASON: &str = "(no reason given)";
 
 fn add(bucket: &mut Bucket, run: &Run, prices: &Prices) {
     bucket.runs += 1;
-    bucket.cost += prices::run_cost(run, prices).usd;
+    let cost = prices::run_cost(run, prices);
+    bucket.cost += cost.usd;
+    bucket.unpriced_calls += cost.unpriced_calls;
+    bucket.assumed_calls += cost.assumed_calls;
+    bucket.input_tokens += run.totals.all_input_tokens();
+    bucket.cache_read_tokens += run.totals.cache_read_tokens;
     match run.feedback.as_ref().map(|feedback| feedback.rating) {
         Some(Rating::Good) => bucket.rated_good += 1,
         Some(Rating::Bad) => bucket.rated_bad += 1,
         None => {}
     }
     *bucket.results.entry(run.result_label().to_string()).or_default() += 1;
-    bucket.tokens += run.totals.input_tokens + run.totals.output_tokens;
+    bucket.tokens += run.totals.all_input_tokens() + run.totals.output_tokens;
     if let Some(end) = &run.ended {
         bucket.finished += 1;
         bucket.durations.push(end.at_s);
@@ -419,7 +441,11 @@ fn summarize(buckets: &[Bucket], durations: &[f64]) -> Summary {
         median_s: percentile(durations, 0.5),
         p95_s: percentile(durations, 0.95),
         tokens_per_run: (runs > 0).then(|| tokens / runs as f64),
+        input_tokens: buckets.iter().map(|b| b.input_tokens).sum(),
+        cache_read_tokens: buckets.iter().map(|b| b.cache_read_tokens).sum(),
         cost: buckets.iter().map(|b| b.cost).sum(),
+        unpriced_calls: buckets.iter().map(|b| b.unpriced_calls).sum(),
+        assumed_calls: buckets.iter().map(|b| b.assumed_calls).sum(),
         good: buckets.iter().map(|b| b.good).sum(),
         rated_good: buckets.iter().map(|b| b.rated_good).sum(),
         rated_bad: buckets.iter().map(|b| b.rated_bad).sum(),
@@ -658,7 +684,7 @@ mod tests {
         for id in ["a", "b", "c"] {
             store.runs.get_mut(id).unwrap().attrs.insert("model".into(), "hosted-large".into());
         }
-        let prices = Prices { by_model: [("hosted".to_string(), prices::Price { input: 2.0, output: 8.0 })].into() };
+        let prices = Prices { by_model: [("hosted".to_string(), prices::Price { input: 2.0, output: 8.0, ..prices::Price::default() })].into() };
         let trends = build(store.runs.values(), None, Range::Day, now, &prices);
         let s = &trends.summary;
         assert!((s.cost - 6.0).abs() < 1e-9);
