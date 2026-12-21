@@ -114,11 +114,71 @@ struct FeedbackForm {
     message: Option<(String, bool)>,
 }
 
+/// The explanation shown in the price window, so nobody has to take the
+/// figures on trust. Keep in step with `prices::Price::cost` and the README.
+const COST_EXPLAINED: &[&str] = &[
+    "1. A step that reports its own cost (cost_usd) is taken as is. The price list is not used for it.",
+    "2. Otherwise, for a model step with token counts, the model's row is found: the exact name, or else the longest \
+     row name the model's name starts with.",
+    "3. Cost = (input tokens × Input + output tokens × Output + cache-read tokens × Cache read + cache-write tokens × \
+     Cache write + 1-hour cache-write tokens × Cache write, 1 h) ÷ 1,000,000.",
+    "4. Input tokens here are the ones charged at the normal rate. Tokens read from or written to a cache are counted \
+     separately and never twice.",
+    "5. A cache price left empty falls back: 1-hour write to Cache write, then to Input. The result is shown with ≈ \
+     and called an estimate.",
+    "6. A model with no row has no cost. Its calls are counted and reported as not included.",
+    "7. A run's cost is the sum over its steps, plus any cost its eval cases reported. Trends adds up the runs.",
+    "Not applied: batch discounts, surcharges for long prompts, region or speed, and per-request fees such as web \
+     search. For calls billed that way, have the program report cost_usd.",
+    "Cache writes reported by OpenAI-style APIs are not read automatically; cache reads are. Runs recorded before \
+     cache support through such an API count cached tokens as input, so their cost is an upper bound.",
+    "Prices are yours to enter and are applied to every run when shown, old runs included. This is a calculation, \
+     not your provider's invoice: the README lists every known way the two can differ.",
+];
+
 /// The price list being edited in its window.
 struct PriceEditor {
-    rows: Vec<(String, Price)>,
+    rows: Vec<PriceRow>,
     new_name: String,
     error: Option<String>,
+}
+
+/// One model in the price editor. The cache prices are optional, so they
+/// are edited as text: an empty box means "not set".
+struct PriceRow {
+    name: String,
+    input: f64,
+    output: f64,
+    cache_read: String,
+    cache_write: String,
+    cache_write_1h: String,
+}
+
+impl PriceRow {
+    fn new(name: String, price: Price) -> Self {
+        let text = |value: Option<f64>| value.map(|v| v.to_string()).unwrap_or_default();
+        PriceRow {
+            name,
+            input: price.input,
+            output: price.output,
+            cache_read: text(price.cache_read),
+            cache_write: text(price.cache_write),
+            cache_write_1h: text(price.cache_write_1h),
+        }
+    }
+
+    fn price(&self) -> Result<Price, String> {
+        let parse = |text: &str, what: &str| {
+            prices::parse_optional_price(text).map_err(|e| format!("{}, {what}: {e}.", self.name))
+        };
+        Ok(Price {
+            input: self.input,
+            output: self.output,
+            cache_read: parse(&self.cache_read, "cache read")?,
+            cache_write: parse(&self.cache_write, "cache write")?,
+            cache_write_1h: parse(&self.cache_write_1h, "1-hour cache write")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,8 +319,8 @@ impl RunboardApp {
             .resizable(true)
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(middle)
-            .default_size([680.0, 440.0])
-            .min_width(520.0)
+            .default_size([980.0, 520.0])
+            .min_width(820.0)
             .show(
             ctx,
             |ui| {
@@ -285,27 +345,58 @@ impl RunboardApp {
                     .weak(),
                 );
                 ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "The three cache prices matter only for models called with prompt caching. Left empty, cached \
+                         tokens are charged at the input price and the cost is marked as an estimate.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    egui::Grid::new("price_rows").striped(true).spacing([28.0, 8.0]).min_col_width(130.0).show(ui, |ui| {
-                        for heading in ["Model or prefix", "Input, $ per 1M", "Output, $ per 1M"] {
-                            ui.label(RichText::new(heading).weak());
+                    egui::Grid::new("price_rows").striped(true).spacing([22.0, 8.0]).min_col_width(96.0).show(ui, |ui| {
+                        for (heading, hint) in [
+                            ("Model or prefix", ""),
+                            ("Input", "Tokens sent at the normal rate."),
+                            ("Output", "Tokens the model wrote, reasoning included."),
+                            ("Cache read", "Tokens read from a prompt cache. Often a fraction of the input price."),
+                            ("Cache write", "Tokens written to a prompt cache (the short-lived kind). Often above the input price."),
+                            ("Cache write, 1 h", "Tokens written to a one-hour prompt cache, where the provider has one."),
+                        ] {
+                            let label = ui.label(RichText::new(heading).weak());
+                            if !hint.is_empty() {
+                                label.on_hover_text(format!("{hint} Dollars per million tokens."));
+                            }
                         }
                         ui.end_row();
-                        for (name, price) in &mut editor.rows {
-                            ui.label(name.as_str());
-                            for value in [&mut price.input, &mut price.output] {
+                        for row in &mut editor.rows {
+                            ui.label(row.name.as_str());
+                            for value in [&mut row.input, &mut row.output] {
                                 ui.add(egui::DragValue::new(value).range(0.0..=10_000.0).speed(0.05).max_decimals(3).prefix("$"));
+                            }
+                            for text in [&mut row.cache_read, &mut row.cache_write, &mut row.cache_write_1h] {
+                                let valid = prices::parse_optional_price(text).is_ok();
+                                let mut edit = egui::TextEdit::singleline(text).desired_width(86.0).hint_text("not set");
+                                if !valid {
+                                    edit = edit.text_color(BAD);
+                                }
+                                ui.add(edit);
                             }
                             ui.end_row();
                         }
                     });
                 });
+                egui::CollapsingHeader::new("How cost is worked out").id_salt("cost_formula").show(ui, |ui| {
+                    for line in COST_EXPLAINED {
+                        ui.label(RichText::new(*line).weak());
+                    }
+                });
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut editor.new_name).hint_text("another model or prefix").desired_width(300.0));
                     let name = editor.new_name.trim().to_string();
-                    let known = editor.rows.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&name));
+                    let known = editor.rows.iter().any(|row| row.name.eq_ignore_ascii_case(&name));
                     if ui.add_enabled(!name.is_empty() && !known, egui::Button::new("Add")).clicked() {
-                        editor.rows.push((name, Price::default()));
+                        editor.rows.push(PriceRow::new(name, Price::default()));
                         editor.new_name.clear();
                     }
                 });
@@ -320,14 +411,18 @@ impl RunboardApp {
             },
         );
         if save {
-            let list = Prices { by_model: editor.rows.iter().cloned().collect() };
-            match list.save(&self.folder) {
-                Ok(()) => {
+            let parsed: Result<std::collections::BTreeMap<String, Price>, String> =
+                editor.rows.iter().map(|row| row.price().map(|price| (row.name.clone(), price))).collect();
+            match parsed.and_then(|by_model| {
+                let list = Prices { by_model };
+                list.save(&self.folder).map(|()| list).map_err(|e| format!("Could not save: {e}"))
+            }) {
+                Ok(list) => {
                     self.prices = list;
                     self.prices_error = None;
                     self.price_editor = None;
                 }
-                Err(e) => editor.error = Some(format!("Could not save: {e}")),
+                Err(message) => editor.error = Some(message),
             }
         } else if !open {
             self.price_editor = None;
@@ -335,10 +430,11 @@ impl RunboardApp {
     }
 
     fn open_price_editor(&mut self) {
-        let mut rows: Vec<(String, Price)> = self.prices.by_model.iter().map(|(name, price)| (name.clone(), *price)).collect();
+        let mut rows: Vec<PriceRow> =
+            self.prices.by_model.iter().map(|(name, price)| PriceRow::new(name.clone(), *price)).collect();
         for model in prices::models_seen(self.store.runs.values()) {
-            if !rows.iter().any(|(name, _)| name.eq_ignore_ascii_case(&model)) {
-                rows.push((model, Price::default()));
+            if !rows.iter().any(|row| row.name.eq_ignore_ascii_case(&model)) {
+                rows.push(PriceRow::new(model, Price::default()));
             }
         }
         self.price_editor = Some(PriceEditor { rows, new_name: String::new(), error: None });
@@ -793,6 +889,9 @@ fn legend_row<'a>(ui: &mut egui::Ui, entries: impl Iterator<Item = (&'a str, Col
 }
 
 /// A readout with an optional line under it.
+/// Room allowed for one Trends readout when working out how many fit in a row.
+const STAT_WIDTH: f32 = 100.0;
+
 fn stat_with_note(ui: &mut egui::Ui, label: &str, value: &str, color: Option<Color32>, note: Option<RichText>) {
     ui.vertical(|ui| {
         ui.label(RichText::new(label).small().weak());
@@ -849,10 +948,15 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState, prices:
     };
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        // The readouts are collected first and then laid out in rows of
+        // as many as fit, so a narrow window gets more rows, not a cut-off one.
+        let mut stats: Vec<(&str, String, Option<Color32>, Option<RichText>)> = Vec::new();
+        {
+            let mut add = |label: &'static str, value: &str, color: Option<Color32>, note: Option<RichText>| {
+                stats.push((label, value.to_string(), color, note));
+            };
             let pct = |v: f64| format!("{:.0} pts", v * 100.0);
-            stat_with_note(
-                ui,
+            add(
                 "Runs",
                 &summary.runs.to_string(),
                 None,
@@ -869,47 +973,50 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState, prices:
                 }),
             );
             let attention = summary.attention_rate();
-            stat_with_note(
-                ui,
+            add(
                 "Need attention",
                 &attention.map_or("–".into(), fmt_pct),
                 attention.filter(|rate| *rate > 0.0).map(|_| WARN),
                 change_note(attention, before.and_then(|b| b.attention_rate()), true, pct),
             );
             let errors = summary.error_rate();
-            stat_with_note(
-                ui,
+            add(
                 "Errors",
                 &errors.map_or("–".into(), fmt_pct),
                 errors.filter(|rate| *rate > 0.0).map(|_| BAD),
                 change_note(errors, before.and_then(|b| b.error_rate()), true, pct),
             );
-            stat_with_note(
-                ui,
+            add(
                 "Median time",
                 &summary.median_s.map_or("–".into(), fmt_secs),
                 None,
                 change_note(summary.median_s, before.and_then(|b| b.median_s), true, fmt_secs),
             );
-            stat_with_note(ui, "95% finish within", &summary.p95_s.map_or("–".into(), fmt_secs), None, None);
-            stat_with_note(
-                ui,
+            add("95% finish within", &summary.p95_s.map_or("–".into(), fmt_secs), None, None);
+            add(
                 "Tokens per run",
                 &summary.tokens_per_run.map_or("–".into(), fmt_count),
                 None,
                 change_note(summary.tokens_per_run, before.and_then(|b| b.tokens_per_run), true, fmt_count),
             );
+            if let Some(share) = summary.cache_read_share() {
+                add(
+                    "Input from cache",
+                    &format!("{:.0}%", share * 100.0),
+                    None,
+                    Some(RichText::new("of all tokens sent").small().weak()),
+                );
+            }
             if summary.cost > 0.0 {
-                stat_with_note(ui, "Cost", &fmt_cost(summary.cost), None, None);
-                stat_with_note(
-                    ui,
+                let cost = if summary.assumed_calls > 0 { format!("≈ {}", fmt_cost(summary.cost)) } else { fmt_cost(summary.cost) };
+                add("Cost", &cost, None, None);
+                add(
                     "Cost per run",
                     &summary.cost_per_run().map_or("–".into(), fmt_cost),
                     None,
                     change_note(summary.cost_per_run(), before.and_then(|b| b.cost_per_run()), true, fmt_cost),
                 );
-                stat_with_note(
-                    ui,
+                add(
                     "Cost per good result",
                     &summary.cost_per_good_result().map_or("–".into(), fmt_cost),
                     None,
@@ -918,15 +1025,25 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState, prices:
             }
             let rated = summary.rated_good + summary.rated_bad;
             if rated > 0 {
-                stat_with_note(
-                    ui,
+                add(
                     "Rated bad",
                     &format!("{} of {rated}", summary.rated_bad),
                     (summary.rated_bad > 0).then_some(BAD),
                     Some(RichText::new("of the runs someone rated").small().weak()),
                 );
             }
-        });
+        }
+        let per_row = ((ui.available_width() / STAT_WIDTH).floor() as usize).max(1);
+        for (index, row) in stats.chunks(per_row).enumerate() {
+            if index > 0 {
+                ui.add_space(6.0);
+            }
+            ui.horizontal(|ui| {
+                for (label, value, color, note) in row {
+                    stat_with_note(ui, label, value, *color, note.clone());
+                }
+            });
+        }
         if summary.cost > 0.0 {
             ui.label(
                 RichText::new(
@@ -934,6 +1051,28 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState, prices:
                 )
                 .small()
                 .weak(),
+            );
+        }
+        // What stands between these figures and the bill.
+        if summary.assumed_calls > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Cost is an estimate: {} model call(s) used cached tokens whose model has no cache price, so they were \
+                     charged at the input price. Set cache prices under Model prices.",
+                    summary.assumed_calls
+                ))
+                .small()
+                .color(WARN),
+            );
+        }
+        if summary.unpriced_calls > 0 && summary.cost > 0.0 {
+            ui.label(
+                RichText::new(format!(
+                    "{} model call(s) have token counts but no price for their model and are not in the cost.",
+                    summary.unpriced_calls
+                ))
+                .small()
+                .color(WARN),
             );
         }
         if before.is_some() {
@@ -1155,7 +1294,14 @@ fn cost_stat(ui: &mut egui::Ui, cost: prices::RunCost) {
         if cost.unpriced_calls > 0 {
             note += &format!(" {} model call(s) have no price and are not included.", cost.unpriced_calls);
         }
-        (fmt_cost(cost.usd), note.trim().to_string())
+        if cost.assumed_calls > 0 {
+            note += &format!(
+                " An estimate: {} model call(s) used cached tokens with no cache price set, charged at the input price.",
+                cost.assumed_calls
+            );
+        }
+        let text = if cost.assumed_calls > 0 { format!("≈ {}", fmt_cost(cost.usd)) } else { fmt_cost(cost.usd) };
+        (text, note.trim().to_string())
     };
     let response = ui
         .vertical(|ui| {
@@ -1331,7 +1477,18 @@ fn live_view(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut LiveState,
         stat(ui, "Steps", &run.steps.len().to_string(), None);
         let errors = run.totals.errors;
         stat(ui, "Errors", &errors.to_string(), (errors > 0).then_some(BAD));
-        stat(ui, "Tokens in", &fmt_count(run.totals.input_tokens), None);
+        let cached = run.totals.cache_read_tokens + run.totals.cache_write_tokens;
+        let tokens_in = ui
+            .scope(|ui| stat(ui, "Tokens in", &fmt_count(run.totals.all_input_tokens()), None))
+            .response;
+        if cached > 0.0 {
+            tokens_in.on_hover_text(format!(
+                "Everything sent to models. {} was read from a prompt cache and {} written to one; {} was charged at the normal input rate.",
+                fmt_count(run.totals.cache_read_tokens),
+                fmt_count(run.totals.cache_write_tokens),
+                fmt_count(run.totals.input_tokens)
+            ));
+        }
         stat(ui, "Tokens out", &fmt_count(run.totals.output_tokens), None);
         cost_stat(ui, prices::run_cost(run, prices));
         stat(ui, "Started", &local_time(run.started), None);
@@ -1536,7 +1693,7 @@ fn compare_section(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut Live
 
     // --- Summary -------------------------------------------------------
     let now = Utc::now();
-    let tokens = |r: &Run| r.totals.input_tokens + r.totals.output_tokens;
+    let tokens = |r: &Run| r.totals.all_input_tokens() + r.totals.output_tokens;
     egui::Grid::new("compare_summary").spacing([24.0, 4.0]).show(ui, |ui| {
         for heading in ["", "This run", "Other run", "Change"] {
             ui.label(RichText::new(heading).weak());
@@ -1633,10 +1790,7 @@ fn compare_section(ui: &mut egui::Ui, run: &Run, store: &Store, state: &mut Live
                     None => RichText::new("–").weak(),
                 };
                 let step_tokens = |step: Option<&store::Step>| {
-                    step.map(|s| {
-                        s.event.metrics.get("input_tokens").copied().unwrap_or(0.0)
-                            + s.event.metrics.get("output_tokens").copied().unwrap_or(0.0)
-                    })
+                    step.map(|s| prices::Usage::of(&s.event.metrics).total())
                     .filter(|total| *total > 0.0)
                     .map_or("–".to_string(), fmt_count)
                 };
@@ -1890,9 +2044,16 @@ fn steps_section(ui: &mut egui::Ui, run: &Run, state: &mut LiveState, prices: &P
                         ui.label(RichText::new(format!("{name}: {}", fmt_number(*value))).weak());
                     }
                     match prices::step_cost(step, run, prices) {
-                        StepCost::Priced(usd) => {
+                        StepCost::Priced { usd, assumed: false } => {
                             ui.label(RichText::new(format!("cost: {}", fmt_cost(usd))).weak())
                                 .on_hover_text("Worked out from the token counts and your model prices.");
+                        }
+                        StepCost::Priced { usd, assumed: true } => {
+                            ui.label(RichText::new(format!("cost: about {}", fmt_cost(usd))).color(WARN)).on_hover_text(
+                                "An estimate. This call used cached tokens, and the price list has no cache price for \
+                                 its model, so they were charged at the input price. Set the cache prices under \
+                                 Trends, Model prices.",
+                            );
                         }
                         StepCost::Unpriced => {
                             ui.label(RichText::new("cost: no price for this model").weak());
@@ -1951,14 +2112,19 @@ fn steps_section(ui: &mut egui::Ui, run: &Run, state: &mut LiveState, prices: &P
                     ui.label(fmt_ms(step.event.duration_ms));
                 });
                 row.col(|ui| {
-                    let tokens_in = step.event.metrics.get("input_tokens");
-                    let tokens_out = step.event.metrics.get("output_tokens");
-                    if tokens_in.is_some() || tokens_out.is_some() {
-                        ui.label(format!(
-                            "{} / {}",
-                            fmt_count(tokens_in.copied().unwrap_or(0.0)),
-                            fmt_count(tokens_out.copied().unwrap_or(0.0))
-                        ));
+                    // "In" is everything sent to the model, cached or not.
+                    let usage = prices::Usage::of(&step.event.metrics);
+                    if usage.total() > 0.0 || step.event.metrics.contains_key("input_tokens") {
+                        let label = ui.label(format!("{} / {}", fmt_count(usage.all_input()), fmt_count(usage.output)));
+                        if usage.cache_read + usage.cache_write > 0.0 {
+                            label.on_hover_text(format!(
+                                "Of the {} in: {} read from cache, {} written to cache, {} at the normal rate.",
+                                fmt_count(usage.all_input()),
+                                fmt_count(usage.cache_read),
+                                fmt_count(usage.cache_write),
+                                fmt_count(usage.input)
+                            ));
+                        }
                     }
                 });
                 row.col(|ui| {
@@ -1985,8 +2151,7 @@ fn charts_section(ui: &mut egui::Ui, run: &Run) {
         .steps
         .iter()
         .map(|s| {
-            running_total += s.event.metrics.get("input_tokens").copied().unwrap_or(0.0)
-                + s.event.metrics.get("output_tokens").copied().unwrap_or(0.0);
+            running_total += prices::Usage::of(&s.event.metrics).total();
             [s.end_s, running_total]
         })
         .collect();

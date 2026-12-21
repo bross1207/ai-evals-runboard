@@ -155,7 +155,10 @@ impl Case {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Totals {
+    /// Input charged at the normal rate: excludes cache reads and writes.
     pub input_tokens: f64,
+    pub cache_read_tokens: f64,
+    pub cache_write_tokens: f64,
     pub output_tokens: f64,
     pub cost_usd: f64,
     pub errors: usize,
@@ -381,9 +384,16 @@ impl Run {
 }
 
 impl Totals {
+    /// Everything sent to models, cached or not.
+    pub fn all_input_tokens(&self) -> f64 {
+        self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+    }
+
     fn add(&mut self, metrics: &BTreeMap<String, f64>) {
         let get = |name: &str| metrics.get(name).copied().unwrap_or(0.0);
         self.input_tokens += get("input_tokens");
+        self.cache_read_tokens += get("cache_read_tokens");
+        self.cache_write_tokens += get("cache_write_tokens").max(get("cache_write_1h_tokens"));
         self.output_tokens += get("output_tokens");
         self.cost_usd += get("cost_usd");
     }
@@ -817,7 +827,7 @@ mod tests {
         assert_eq!(run.logs.len(), 1);
         assert_eq!(
             run.totals,
-            Totals { input_tokens: 800.0, output_tokens: 150.0, cost_usd: 0.003, errors: 2 }
+            Totals { input_tokens: 800.0, output_tokens: 150.0, cost_usd: 0.003, errors: 2, ..Totals::default() }
         );
 
         // While running, elapsed time keeps growing with the clock.

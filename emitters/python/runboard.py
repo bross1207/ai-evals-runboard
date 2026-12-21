@@ -59,7 +59,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 VERSION = 1
-EMITTER = "python/2"
+EMITTER = "python/3"
 MAX_TEXT = 16_000
 MAX_REQUEST_TEXT = 200_000   # a recorded request is kept whole up to this, so it can be replayed
 SHARED_PROMPT_MIN = 400      # system prompts at least this long are written once per run
@@ -243,6 +243,36 @@ def _reset(var, token):
         pass  # the block was left from a different context than it was entered in
 
 
+def _count(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _token_counts(usage):
+    """Token counts from an OpenAI-style or Anthropic usage block, as
+    keyword arguments for `Step.set_usage`. `input_tokens` comes out as the
+    tokens charged at the normal rate; cached ones are counted beside it."""
+    first = lambda *keys: next((v for v in (_get(usage, k) for k in keys) if v is not None), None)
+    counts = {"input_tokens": first("prompt_tokens", "input_tokens"),
+              "output_tokens": first("completion_tokens", "output_tokens")}
+    read, written = _get(usage, "cache_read_input_tokens"), _get(usage, "cache_creation_input_tokens")
+    details = first("prompt_tokens_details", "input_tokens_details")
+    if read is not None or written is not None:
+        # Anthropic: the three input counts are separate already.
+        one_hour = _count(_get(_get(usage, "cache_creation"), "ephemeral_1h_input_tokens"))
+        cache = {"cache_read_tokens": _count(read), "cache_write_tokens": max(_count(written), one_hour),
+                 "cache_write_1h_tokens": one_hour}
+    elif details is not None:
+        # OpenAI-style: cached tokens are counted inside the prompt total.
+        cached = _count(_get(details, "cached_tokens"))
+        if cached and isinstance(counts["input_tokens"], (int, float)):
+            counts["input_tokens"] = max(counts["input_tokens"] - cached, 0)
+        cache = {"cache_read_tokens": cached}
+    else:
+        cache = {}
+    counts.update({name: value for name, value in cache.items() if value})
+    return counts
+
+
 class Step:
     def __init__(self, run, span, name, step_type, input, parent, announce, model=None):
         self.run, self.span, self.name, self.step_type = run, span, name, step_type
@@ -263,14 +293,34 @@ class Step:
             self._first_token_at = time.perf_counter()
 
     def set_usage(self, input_tokens=None, output_tokens=None, cost_usd=None, **more):
-        """Adds token counts (and any other numbers) to the step's metrics."""
+        """Adds token counts (and any other numbers) to the step's metrics.
+
+        `input_tokens` are the tokens charged at the normal input rate. With
+        prompt caching, pass the rest separately so cost comes out right:
+        `cache_read_tokens`, `cache_write_tokens` (all writes) and
+        `cache_write_1h_tokens` (the part of the writes with a one-hour
+        lifetime). `usage_from` does this for you."""
         values = dict(input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost_usd, **more)
         self.metrics = {**(self.metrics or {}), **{k: v for k, v in values.items() if v is not None}}
 
     def usage_from(self, response):
         """Reads token counts from a model response: Ollama's native API,
         an OpenAI-style API, or Anthropic's. Takes a dict or an SDK object.
-        Unknown shapes are ignored."""
+        Unknown shapes are ignored.
+
+        Prompt-cache counts are read too, and `input_tokens` always ends up
+        as the tokens charged at the normal rate, whichever way the provider
+        counts:
+
+          Anthropic     input_tokens already leaves cached tokens out;
+                        cache_read_input_tokens and cache_creation_input_tokens
+                        are recorded beside it, with the one-hour part of the
+                        writes when the response breaks it down.
+          OpenAI-style  prompt_tokens (or input_tokens) includes the cached
+                        tokens reported under *_tokens_details.cached_tokens,
+                        so they are taken off it. A cache-write count, where
+                        one is reported, is not read: pass it yourself with
+                        set_usage if your model charges for writes."""
         usage = _get(response, "usage")
         if _get(response, "eval_count") is not None or _get(response, "prompt_eval_count") is not None:
             # Ollama /api/chat and /api/generate. Durations are nanoseconds.
@@ -278,9 +328,8 @@ class Step:
             speed = round(output / (nanos / 1e9), 1) if output and nanos else None
             self.set_usage(_get(response, "prompt_eval_count"), output, tokens_per_sec=speed)
         elif usage is not None:
-            first = lambda *keys: next((v for v in (_get(usage, k) for k in keys) if v is not None), None)
             speed = _get(_get(response, "timings"), "predicted_per_second")  # llama.cpp
-            self.set_usage(first("prompt_tokens", "input_tokens"), first("completion_tokens", "output_tokens"),
+            self.set_usage(**_token_counts(usage),
                            tokens_per_sec=round(speed, 1) if isinstance(speed, (int, float)) else None)
         if self.model is None and isinstance(_get(response, "model"), str):
             self.model = _get(response, "model")

@@ -31,8 +31,46 @@
   `prices.json` with made-up prices, so Trends has feedback and cost to
   show. An existing `prices.json` is left alone.
 
+- **Prompt-cache tokens in cost.** Three new well-known metrics,
+  `cache_read_tokens`, `cache_write_tokens` and `cache_write_1h_tokens`,
+  and three optional prices per model to go with them. Cached tokens are
+  charged at their own prices instead of being left out. Where a cache
+  price is missing they are charged at the input price and the figure is
+  marked as an estimate (`≈`), on the step, the run and Trends.
+- Python emitter (`python/3`): `usage_from` reads cache counts from
+  Anthropic and OpenAI-style responses and records `input_tokens` as the
+  part charged at the normal rate for both.
+- Trends: "Input from cache", and a line naming how many model calls are
+  missing from the cost or estimated.
+- "How cost is worked out" in the Model prices window, and the same rules
+  in full in the README's Cost section, with a table of every known way
+  the figure can differ from a provider's bill.
+- "Tokens in" and the tokens column now count everything sent, cached or
+  not.
+
+### Changed
+
+- `input_tokens` is now defined as excluding cached tokens (SPEC section
+  4). Nothing changes for runs without prompt caching. A program that
+  used an OpenAI-style API with caching and the old emitter recorded
+  cached tokens inside `input_tokens`; those old runs are priced as if
+  nothing had been cached.
+
+### Fixed
+
+- Trends: when the readouts did not fit on one line, everything below
+  them disappeared. They now continue on a second line.
+
 ### Notes
 
+- Cost covers input, output and cache tokens only. Batch discounts,
+  long-prompt, regional and speed surcharges and per-request fees are not
+  applied; a program billed that way should report `cost_usd`.
+- An OpenAI-style cache-write count is not read by `usage_from`, because
+  how it relates to the prompt total could not be confirmed. Pass it with
+  `set_usage` if your model charges for cache writes.
+- The cache handling was checked with made-up usage blocks in the shapes
+  the providers document, not against live Anthropic or OpenAI calls.
 - No change to `v`: `feedback` is a new optional event kind, which older
   readers skip.
 - A `feedback` line is not counted as activity: it does not make an
