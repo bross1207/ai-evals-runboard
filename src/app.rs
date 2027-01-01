@@ -21,10 +21,10 @@ use crate::store::{self, CaseRow, Change, Run, Status, Store};
 use crate::trends::{self, Range, Trends};
 use crate::watcher::{Update, Watcher};
 
-pub(crate) const GOOD: Color32 = Color32::from_rgb(110, 200, 120);
-pub(crate) const BAD: Color32 = Color32::from_rgb(235, 90, 80);
-pub(crate) const WARN: Color32 = Color32::from_rgb(240, 180, 60);
-pub(crate) const RUNNING: Color32 = Color32::from_rgb(90, 170, 250);
+pub(crate) const GOOD: Color32 = industrial_egui_theme::colors::GREEN;
+pub(crate) const BAD: Color32 = industrial_egui_theme::colors::RED;
+pub(crate) const WARN: Color32 = industrial_egui_theme::colors::AMBER;
+pub(crate) const RUNNING: Color32 = industrial_egui_theme::colors::CYAN;
 
 /// The version in Cargo.toml, shown in the top right corner.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,10 +34,10 @@ const LIVENESS_CHECK_EVERY: Duration = Duration::from_secs(2);
 
 fn step_color(step_type: StepType) -> Color32 {
     match step_type {
-        StepType::Llm => Color32::from_rgb(90, 160, 245),
-        StepType::Tool => Color32::from_rgb(110, 200, 130),
-        StepType::Retrieval => Color32::from_rgb(190, 140, 235),
-        StepType::Other => Color32::from_rgb(160, 160, 170),
+        StepType::Llm => industrial_egui_theme::colors::BLUE,
+        StepType::Tool => industrial_egui_theme::colors::GREEN,
+        StepType::Retrieval => industrial_egui_theme::colors::PURPLE,
+        StepType::Other => industrial_egui_theme::colors::MUTED,
     }
 }
 
@@ -1135,7 +1135,7 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState, prices:
             };
             let median = series(trends::Bucket::median_s);
             let p95 = series(trends::Bucket::p95_s);
-            let blue = Color32::from_rgb(90, 160, 245);
+            let blue = industrial_egui_theme::colors::BLUE;
             legend_row(ui, [("Median", blue), ("95th percentile", WARN)].into_iter());
             bucket_plot("trend_duration", &trends, chart_height)
                 .show(ui, |plot| {
@@ -1173,7 +1173,7 @@ fn trends_view(ui: &mut egui::Ui, store: &Store, state: &mut TrendState, prices:
             let mut datasets: Vec<&str> = trends.evals.iter().map(|e| e.dataset.as_str()).collect();
             datasets.sort_unstable();
             datasets.dedup();
-            let palette = [GOOD, Color32::from_rgb(90, 160, 245), WARN, Color32::from_rgb(185, 140, 230)];
+            let palette = [GOOD, industrial_egui_theme::colors::BLUE, WARN, Color32::from_rgb(185, 140, 230)];
             legend_row(
                 ui,
                 datasets.iter().enumerate().map(|(n, dataset)| (*dataset, palette[n % palette.len()])),
@@ -2158,14 +2158,14 @@ fn charts_section(ui: &mut egui::Ui, run: &Run) {
 
     // (title, color, points, draw as separate dots instead of a line)
     let mut charts: Vec<(&str, Color32, &[[f64; 2]], bool)> = vec![
-        ("Step duration (ms)", Color32::from_rgb(240, 180, 60), &durations, true),
-        ("Total tokens so far", Color32::from_rgb(90, 160, 245), &tokens, false),
+        ("Step duration (ms)", industrial_egui_theme::colors::AMBER, &durations, true),
+        ("Total tokens so far", industrial_egui_theme::colors::BLUE, &tokens, false),
     ];
     let palette = [
-        Color32::from_rgb(110, 200, 130),
-        Color32::from_rgb(190, 140, 235),
-        Color32::from_rgb(235, 120, 90),
-        Color32::from_rgb(80, 200, 210),
+        industrial_egui_theme::colors::GREEN,
+        industrial_egui_theme::colors::PURPLE,
+        industrial_egui_theme::colors::ORANGE,
+        industrial_egui_theme::colors::CYAN,
     ];
     for (index, (name, points)) in run.metrics.iter().enumerate() {
         charts.push((name.as_str(), palette[index % palette.len()], points, false));

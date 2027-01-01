@@ -1740,6 +1740,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "industrial-egui-theme"
+version = "0.1.2"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3011,13 +3018,14 @@ dependencies = [
 
 [[package]]
 name = "runboard"
-version = "0.60.0"
+version = "0.62.0"
 dependencies = [
  "chrono",
  "dirs",
  "eframe",
  "egui_extras",
  "egui_plot",
+ "industrial-egui-theme",
  "libc",
  "rfd",
  "serde",

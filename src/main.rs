@@ -56,6 +56,9 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Runboard",
         options,
-        Box::new(move |cc| Ok(Box::new(app::RunboardApp::new(cc, folder)))),
+        Box::new(move |cc| {
+            industrial_egui_theme::apply(&cc.egui_ctx);
+            Ok(Box::new(app::RunboardApp::new(cc, folder)))
+        }),
     )
 }

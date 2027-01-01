@@ -426,3 +426,13 @@ walks through adding it to a program.
 - Lab: other providers (Claude, OpenAI, Copilot), chosen automatically from
   the recorded model name; images; running a changed prompt over a whole eval set
 - A socket transport for remote agents
+
+## Shared desktop theme
+
+The app uses the Industrial palette and widget style from the shared crate.
+
+The source build uses the local `industrial-egui-theme` crate. Place its source
+folder as a sibling of this project (for example, `~/dev/industrial-egui-theme`)
+before running Cargo or the macOS bundle script. The compiled app includes
+the theme; end users of built binaries do not need the crate. The shared crate
+has not yet been published to a registry.

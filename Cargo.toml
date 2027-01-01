@@ -1,9 +1,10 @@
 [package]
 name = "runboard"
-version = "0.60.0"
+version = "0.62.0"
 edition = "2024"
 
 [dependencies]
+industrial-egui-theme = { path = "../industrial-egui-theme", version = "0.1.0" }
 chrono = "0.4.46"
 dirs = "7.0.0"
 eframe = "0.38.1"
